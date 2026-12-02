@@ -1,0 +1,7 @@
+/assets/
+/tools/
+/Toy Box Test*/
+/*.exe
+/buildstamp.lua
+__pycache__/
+*.py[cod]

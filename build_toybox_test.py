@@ -243,6 +243,10 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     call_with_dropin = code_rva + CALL_WITH_DROPIN
     get_image_base = code_rva + GET_IMAGE_BASE
     watch_figure = f"call {code_rva + TRACK_FIGURE}" if with_figure else ""
+    track_camera = ""
+    if arenas_and_discs:
+        from coop_camera import CAMERA_TICK
+        track_camera = f"call {code_rva + CAMERA_TICK}"
     remember_pad = ""
     if strict_slots:
         from coop_player_slot import remember_xinput_device
@@ -325,6 +329,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         push eax
         call {get_image_base}
         {watch_figure}
+        {track_camera}
 
         cmp dword ptr [edi + 0x38c], 0
         jne poll_done
@@ -411,12 +416,25 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         push eax
         call {rva(IS_TOY_BOX_WORLD)}
     """
+    block_intro = f"""
+        mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
+        mov eax, dword ptr [ecx + 0x168]
+        lea edx, [ebx + {rva(WORLD_IS_INTRO)}]
+        push 0
+        push 0
+        push eax
+        push edx
+        call {rva(WORLD_PROPERTY_BOOL)}
+        test al, al
+        jnz blocked
+    """
     choose_figure = ""
     enter_join = ""
     leave_join = ""
     if arenas_and_discs:
         from coop_arenas_discs import CHECK_COOP_WORLD, JOINING_COOP_WORLD, choose_world_figure
         can_join_world = f"call {code_rva + CHECK_COOP_WORLD}"
+        block_intro = ""
         choose_figure = choose_world_figure(code_rva)
         enter_join = f"inc dword ptr [ebx + {state_rva + JOINING_COOP_WORLD}]"
         leave_join = f"dec dword ptr [ebx + {state_rva + JOINING_COOP_WORLD}]"
@@ -461,16 +479,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         test al, al
         jnz blocked
 
-        mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
-        mov eax, dword ptr [ecx + 0x168]
-        lea edx, [ebx + {rva(WORLD_IS_INTRO)}]
-        push 0
-        push 0
-        push eax
-        push edx
-        call {rva(WORLD_PROPERTY_BOOL)}
-        test al, al
-        jnz blocked
+        {block_intro}
         mov eax, esi
         pop esi
         ret
@@ -544,7 +553,9 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         functions += single_pad_hooks(code_rva, state_rva)
     if arenas_and_discs:
         from coop_arenas_discs import arenas_and_discs_hooks
+        from coop_camera import camera_hooks
         functions += arenas_and_discs_hooks(code_rva, state_rva)
+        functions += camera_hooks(code_rva, state_rva)
     for offset, source in functions:
         if len(payload) > offset:
             raise ValueError("The assembled hook exceeds its allotted space")
@@ -601,8 +612,9 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         with_figure = True
     if arenas_and_discs:
         from coop_arenas_discs import DISC_POINTERS, ARENA_DISC_CALLS
+        from coop_camera import CAMERA_CALLS
         slots.extend(DISC_POINTERS)
-        calls += ARENA_DISC_CALLS
+        calls += ARENA_DISC_CALLS + CAMERA_CALLS
     relocations = {
         entry.rva for block in pe.DIRECTORY_ENTRY_BASERELOC
         for entry in block.entries if entry.type == 3
@@ -615,7 +627,7 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
             raise ValueError(f"Unexpected call at {site:#x}")
 
     code_rva = aligned(header.SizeOfImage, header.SectionAlignment)
-    code_pages = 4 if arenas_and_discs else 3 if single_pad else 2 if with_collection else 1
+    code_pages = 5 if arenas_and_discs else 3 if single_pad else 2 if with_collection else 1
     state_rva = code_rva + code_pages * header.SectionAlignment
     payload = build_payload(
         code_rva, state_rva, with_figure=with_figure, with_collection=with_collection,
@@ -634,8 +646,8 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         from coop_player_slot import STATE_SIZE
         state_size = STATE_SIZE
     if arenas_and_discs:
-        from coop_arenas_discs import ARENA_DISC_STATE_SIZE
-        state_size = ARENA_DISC_STATE_SIZE
+        from coop_camera import CAMERA_STATE_SIZE
+        state_size = CAMERA_STATE_SIZE
     state_raw_size = aligned(state_size, header.FileAlignment)
     code_raw = len(original)
     state_raw = code_raw + code_raw_size

@@ -3,10 +3,11 @@
 
 from build_toybox_test import (
     BLACK_WIDOW, EVENT_BUS, GAME_PLAYERS, GATEWAY, GATEWAY_ADD_TAG, GATEWAY_FIND_TAG,
-    GATEWAY_REMOVE_TAG, GET_IMAGE_BASE, IRON_MAN, IS_TOY_BOX_WORLD, WORLD_PROPERTY_BOOL,
+    GATEWAY_REMOVE_TAG, GET_IMAGE_BASE, IRON_MAN, IS_TOY_BOX_WORLD, PRIMARY_PLAYER,
+    WORLD_IS_INTRO, WORLD_PROPERTY_BOOL,
     ZONE_MANAGER, rva,
 )
-from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER
+from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, PLAYER_OF_AVATAR
 from coop_player_slot import GET_ROUND_COIN, LUA_PUSH_INTEGER, SET_ROUND_COINS, STATE_SIZE
 
 JOINING_COOP_WORLD = STATE_SIZE
@@ -32,6 +33,10 @@ HEX_REMOVE = 0x34E0
 HEX_TARGET = 0x3540
 HEX_IS_WORLD_EFFECT = 0x3650
 PLAYER_BUTTON_ICONS = 0x3880
+LOCAL_COMBAT_PAIR = 0x3900
+ARENA_TEAM_RELATION = 0x3A40
+ARENA_FRIENDLY_TARGET = 0x3B80
+ARENA_FRIENDLY_FIRE = 0x3C00
 
 IS_PLAYSET = 0x15E0AF8
 IS_CRAWL = 0x165CDC4
@@ -40,8 +45,12 @@ IS_SKIRMISH = 0x167F210
 IS_TRANSITION = 0x15DE498
 PLAYSET_PROPERTIES = 0x16FF6C4
 WORLD_PROPERTY_STRING = 0x10B4C30
+WORLD_PROPERTY_INTEGER = 0x10B4B10
+WORLD_FIGURE_FAMILY = 0x15BDE84
 STRING_COMPARE = 0x42C06F
 EMPTY_STRING = 0x159C934
+STITCH = 1000118
+MERIDA = 1000119
 
 SET_HEX_COINS = 0xB5FB90
 GET_HEX_COIN = 0xB2F0C0
@@ -52,6 +61,11 @@ TRANSLATE_LABEL = 0x8225A0
 TRANSLATE_WITH_SELECTED_ICONS = 0x8225E4
 LOCALIZATION_DEBUG_FLAG = 0x1A444F6
 GUEST_DISC_UID_HIGH = 0x44493202
+SAME_TEAM = 0x1427E50
+FRIENDLY_TARGET = 0x1436570
+FRIENDLY_FIRE = 0x1436600
+FRIENDLY_FIRE_COMPONENT_ID = 0x1AB71AC
+FIND_ACTOR_COMPONENT = 0x6DE640
 
 # These assets change the scene itself and affect both viewports. The IDs
 # come from the Skydome and TextureSet entries in 2.0's virtualreaderdata.lua.
@@ -81,6 +95,13 @@ ARENA_DISC_CALLS = (
     (0x827DC9, TRANSLATE_LABEL, PLAYER_BUTTON_ICONS),
     (0x829388, TRANSLATE_LABEL, PLAYER_BUTTON_ICONS),
     (0x82953C, TRANSLATE_LABEL, PLAYER_BUTTON_ICONS),
+    (0x1436594, SAME_TEAM, ARENA_TEAM_RELATION),
+    (0x1436634, SAME_TEAM, ARENA_TEAM_RELATION),
+    (0xC5FC1E, FRIENDLY_TARGET, ARENA_FRIENDLY_TARGET),
+    (0xC8982E, FRIENDLY_TARGET, ARENA_FRIENDLY_TARGET),
+    (0xC98075, FRIENDLY_FIRE, ARENA_FRIENDLY_FIRE),
+    (0x14366F1, FRIENDLY_FIRE, ARENA_FRIENDLY_FIRE),
+    (0x1436739, FRIENDLY_FIRE, ARENA_FRIENDLY_FIRE),
 )
 
 
@@ -122,12 +143,14 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         mov ebp, eax
         {world_flag(IS_TRANSITION)}
         jnz world_blocked
+        {world_flag(IS_PLAYSET)}
+        jnz world_allowed
+        {world_flag(WORLD_IS_INTRO)}
+        jnz world_blocked
         mov ecx, edi
         push ebp
         call {rva(IS_TOY_BOX_WORLD)}
         test al, al
-        jnz world_allowed
-        {world_flag(IS_PLAYSET)}
         jnz world_allowed
         {world_flag(IS_CRAWL)}
         jnz world_allowed
@@ -176,7 +199,7 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         mov edi, dword ptr [ebx + {rva(ZONE_MANAGER)}]
         mov ebp, dword ptr [edi + 0x168]
         {world_flag(IS_PLAYSET)}
-        jz toybox_pair
+        jz non_playset
         lea eax, [ebx + {rva(EMPTY_STRING)}]
         push eax
         push 0
@@ -213,7 +236,18 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         {select_pair("avengers_pair", 1000103, 1000110)}
         {select_pair("guardians_pair", 1000112, 1000105)}
         {select_pair("spider_pair", 1000115, 1000108)}
+    non_playset:
+        mov ecx, edi
+        push 0
+        push 0
+        push ebp
+        lea eax, [ebx + {rva(WORLD_FIGURE_FAMILY)}]
+        push eax
+        call {rva(WORLD_PROPERTY_INTEGER)}
+        cmp eax, 3
+        je disney_pair
         {select_pair("toybox_pair", IRON_MAN, BLACK_WIDOW)}
+        {select_pair("disney_pair", STITCH, MERIDA)}
     find_free_sku:
         push 0
         push edi
@@ -664,6 +698,147 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         jmp {rva(TRANSLATE_LABEL)}
     """
 
+    # Return the two live avatar handles only for combat queries involving
+    # the local guest in a Toy Box Game or skirmish. ESI is the source's
+    # FriendlyFire component and EDI is the target's actor handle.
+    local_combat_pair = f"""
+        push edi
+        push ebp
+        test edi, edi
+        jz no_combat_pair
+        cmp dword ptr [esi], edi
+        je no_combat_pair
+        call {peer}
+        cmp eax, 4
+        jae no_combat_pair
+        imul eax, eax, 0x48
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        mov edx, dword ptr [ecx + 0xe8]
+        mov ebp, dword ptr [edx + eax + 0x40]
+        test ebp, ebp
+        jz no_combat_pair
+        cmp edi, ebp
+        je guest_in_combat
+        cmp dword ptr [esi], ebp
+        jne no_combat_pair
+    guest_in_combat:
+        call {rva(PRIMARY_PLAYER)}
+        cmp eax, 4
+        jae no_combat_pair
+        imul eax, eax, 0x48
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        mov edx, dword ptr [ecx + 0xe8]
+        mov eax, dword ptr [edx + eax + 0x40]
+        test eax, eax
+        jz no_combat_pair
+        push eax
+        push ebp
+        mov edi, dword ptr [ebx + {rva(ZONE_MANAGER)}]
+        xor eax, eax
+        test edi, edi
+        jz load_combat_pair
+        mov ebp, dword ptr [edi + 0x168]
+        test ebp, ebp
+        jz load_combat_pair
+        {world_flag(IS_TRANSITION)}
+        jnz no_combat_mode
+        {world_flag(IS_SKIRMISH)}
+        jnz load_combat_pair
+        {world_flag(IS_DEFENSE)}
+        jnz load_combat_pair
+        {world_flag(IS_CRAWL)}
+        jmp load_combat_pair
+    no_combat_mode:
+        xor eax, eax
+    load_combat_pair:
+        pop edx
+        test al, al
+        pop eax
+        jnz combat_pair_done
+    no_combat_pair:
+        xor eax, eax
+    combat_pair_done:
+        pop ebp
+        pop edi
+        ret
+    """
+
+    combat_query = f"""
+        push ebx
+        push esi
+        push edi
+        mov esi, ecx
+        mov edi, dword ptr [esp + 0x10]
+        call {get_base}
+        call {code_rva + LOCAL_COMBAT_PAIR}
+        test eax, eax
+        jz stock_relation
+    """
+
+    stock_combat = """
+        mov ecx, esi
+        pop edi
+        pop esi
+        pop ebx
+    """
+
+    def allow_player_duel(original, argument_bytes):
+        return combat_query + f"""
+            cmp edi, eax
+            je allow_hit
+            cmp dword ptr [esi], eax
+            jne stock_relation
+        allow_hit:
+            xor eax, eax
+            {stock_combat}
+            ret {argument_bytes}
+        stock_relation:
+            {stock_combat}
+            jmp {rva(original)}
+        """
+
+    # Use the first avatar's faction relationship for guest/NPC comparisons
+    # while keeping each actual avatar in the damage and targeting calls.
+    arena_team_relation = combat_query + f"""
+        cmp edi, edx
+        jne guest_attacking
+        mov edx, dword ptr [esi]
+        cmp edx, eax
+        je stock_relation
+        test edx, edx
+        jz stock_relation
+        push eax
+        push edx
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        call {rva(PLAYER_OF_AVATAR)}
+        cmp eax, -1
+        pop eax
+        jne stock_relation
+        mov dword ptr [esp + 0x10], eax
+        jmp stock_relation
+    guest_attacking:
+        cmp edi, eax
+        je stock_relation
+        push eax
+        push edi
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        call {rva(PLAYER_OF_AVATAR)}
+        cmp eax, -1
+        pop eax
+        jne stock_relation
+        movzx ecx, word ptr [ebx + {rva(FRIENDLY_FIRE_COMPONENT_ID)}]
+        push ecx
+        push eax
+        call {rva(FIND_ACTOR_COMPONENT)}
+        add esp, 8
+        test eax, eax
+        jz stock_relation
+        mov esi, eax
+    stock_relation:
+        {stock_combat}
+        jmp {rva(SAME_TEAM)}
+    """
+
     return (
         (CHECK_COOP_WORLD, check_world), (JOIN_WORLD_TYPE, join_world_type),
         (SELECT_FIGURE, select_figure),
@@ -676,5 +851,8 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         (HEX_APPLY, route_hex(APPLY_DISC_EFFECT, 0x20)),
         (HEX_REMOVE, route_hex(REMOVE_DISC_EFFECT, 0x1c)),
         (HEX_TARGET, hex_target), (HEX_IS_WORLD_EFFECT, hex_is_world),
-        (PLAYER_BUTTON_ICONS, player_icons),
+        (PLAYER_BUTTON_ICONS, player_icons), (LOCAL_COMBAT_PAIR, local_combat_pair),
+        (ARENA_TEAM_RELATION, arena_team_relation),
+        (ARENA_FRIENDLY_TARGET, allow_player_duel(FRIENDLY_TARGET, 4)),
+        (ARENA_FRIENDLY_FIRE, allow_player_duel(FRIENDLY_FIRE, 8)),
     )

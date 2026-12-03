@@ -29,6 +29,7 @@ AVATAR_INPUT = 0x1C00
 KEY_PRESSED = 0x1CA0
 KEY_RELEASED = 0x1CE0
 KEY_DOWN = 0x1D20
+MOUSE_TOGGLE = 0x1D60
 BLOCK_KEYBOARD = 0xC0
 
 PLAYER_OF_AVATAR = 0x109F5E0
@@ -44,6 +45,8 @@ LUA_GET_TOP = 0x469420
 LUA_CHECK_PLAYER = 0x46B4A0
 LUA_CHECK_STRING = 0x46B350
 LUA_PUSH_NUMBER = 0x469B00
+LUA_TO_BOOLEAN = 0xA9C640
+TOGGLE_MOUSE_POINTER = 0xCE8B30
 
 POINTERS = (
     (0x1727000, KEY_EVALUATE, KEY_WATCHER),
@@ -53,6 +56,7 @@ POINTERS = (
     (WINDOWS_INPUT_VTABLE + 0x38, 0x4A0580, KEY_PRESSED),
     (WINDOWS_INPUT_VTABLE + 0x40, 0x4A05B0, KEY_RELEASED),
     (WINDOWS_INPUT_VTABLE + 0x44, 0x4A1950, KEY_DOWN),
+    (0x16929A0, TOGGLE_MOUSE_POINTER, MOUSE_TOGGLE),
 )
 CALLS = (
     (0xE5D42E, KEYBOARD_MOVEMENT, MOVEMENT),
@@ -110,11 +114,43 @@ def avatar_input_hooks(code_rva, state_rva):
             jmp {rva(original)}
         """
 
+    mouse_toggle = f"""
+        push ebx
+        push esi
+        mov esi, ecx
+        call {get_base}
+        call {code_rva + PEER}
+        cmp eax, 4
+        jae toggle_stock
+        mov ecx, dword ptr [esi + 0xc]
+        test ecx, ecx
+        jz toggle_stock
+        mov ecx, dword ptr [ecx + 4]
+        test ecx, ecx
+        jz toggle_stock
+        push eax
+        push dword ptr [ecx + 4]
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        call {rva(PLAYER_OF_AVATAR)}
+        pop edx
+        cmp eax, edx
+        jne toggle_stock
+        pop esi
+        pop ebx
+        ret 12
+    toggle_stock:
+        mov ecx, esi
+        pop esi
+        pop ebx
+        jmp {rva(TOGGLE_MOUSE_POINTER)}
+    """
+
     return (
         (AVATAR_INPUT, avatar_input),
         (KEY_PRESSED, key_query(0x4A0580)),
         (KEY_RELEASED, key_query(0x4A05B0)),
         (KEY_DOWN, key_query(0x4A1950)),
+        (MOUSE_TOGGLE, mouse_toggle),
     )
 
 
@@ -412,6 +448,22 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False):
         jmp change_done
 
     change_peer:
+        push eax
+        push esi
+        call {rva(LUA_GET_TOP)}
+        add esp, 4
+        cmp eax, 6
+        jb no_revive_flag
+        push 6
+        push esi
+        call {rva(LUA_TO_BOOLEAN)}
+        add esp, 8
+        mov edx, eax
+        jmp swap_selected
+    no_revive_flag:
+        xor edx, edx
+    swap_selected:
+        pop eax
         call {code_rva + SWAP_FIGURE}
     change_done:
         xor eax, eax
@@ -430,8 +482,8 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False):
         jmp {rva(CHANGE_AVATAR)}
     """
 
-    # Only replace a tag that this mod created. If adding the new tag fails,
-    # attempt to restore the previous figure before returning to gameplay.
+    # Only replace a tag that this mod created. Reviving may reattach the
+    # same figure. Restore the previous figure if adding the new tag fails.
     swap_figure = f"""
         push esi
         push edi
@@ -443,8 +495,11 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False):
         cmp dword ptr [ebx + {rva(EVENT_BUS)}], 0
         je swap_done
         mov ebp, dword ptr [ebx + {own_sku}]
+        test edx, edx
+        jnz verify_own_tag
         cmp edi, ebp
         je swap_done
+    verify_own_tag:
         call {peer_tag}
         test eax, eax
         jz swap_done
@@ -452,16 +507,25 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False):
         jne swap_done
         cmp dword ptr [eax + 0x150], ebp
         jne swap_done
+        cmp edi, ebp
+        je remove_own_tag
         push 0
         push edi
         mov ecx, esi
         call {rva(GATEWAY_FIND_TAG)}
         test eax, eax
         jnz swap_done
+    remove_own_tag:
         push 0
         push ebp
         mov ecx, esi
         call {rva(GATEWAY_REMOVE_TAG)}
+        push 0
+        push ebp
+        mov ecx, esi
+        call {rva(GATEWAY_FIND_TAG)}
+        test eax, eax
+        jnz swap_done
         mov dword ptr [ebx + {own_tag}], 0
         call place_replacement
         test eax, eax

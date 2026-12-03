@@ -92,7 +92,7 @@ def place_figure_asm(state_rva):
     """
 
 
-def figure_hooks(state_rva, choose_figure=""):
+def figure_hooks(state_rva, selected_figure=None):
     # Slots 0 and 1 are the two figure positions. The equipment and disc
     # positions use other slot numbers. A live tag provided by the game takes
     # precedence. The recorded SKU and tag address identify just our own tag.
@@ -120,6 +120,29 @@ def figure_hooks(state_rva, choose_figure=""):
         jnz figure_unavailable
 
     """
+    choose_figure = default_figure
+    existing_figure = "jb figure_ready"
+    if selected_figure is not None:
+        choose_figure = f"""
+            mov edi, dword ptr [ebx + {state_rva + selected_figure}]
+            cmp edi, 1000000
+            jb figure_unavailable
+            cmp edi, 2000000
+            jae figure_unavailable
+            push 0
+            push edi
+            mov ecx, esi
+            call {rva(GATEWAY_FIND_TAG)}
+            test eax, eax
+            jnz figure_unavailable
+        """
+        existing_figure = f"""
+            jae next_record
+            mov edx, dword ptr [ebx + {state_rva + selected_figure}]
+            cmp dword ptr [eax + 0x150], edx
+            je figure_ready
+            jmp figure_unavailable
+        """
     prepare = f"""
         push edi
         push esi
@@ -149,7 +172,7 @@ def figure_hooks(state_rva, choose_figure=""):
         cmp dword ptr [eax + 0x150], 1000000
         jb next_record
         cmp dword ptr [eax + 0x150], 2000000
-        jb figure_ready
+        {existing_figure}
 
     next_record:
         inc edi
@@ -158,7 +181,7 @@ def figure_hooks(state_rva, choose_figure=""):
         test ebp, ebp
         jz figure_unavailable
 
-        {choose_figure or default_figure}
+        {choose_figure}
 
     add_figure:
         {place_figure_asm(state_rva)}
@@ -244,6 +267,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     get_image_base = code_rva + GET_IMAGE_BASE
     watch_figure = f"call {code_rva + TRACK_FIGURE}" if with_figure else ""
     track_camera = ""
+    prepare_guest = ""
     if arenas_and_discs:
         from coop_camera import CAMERA_TICK
         track_camera = f"call {code_rva + CAMERA_TICK}"
@@ -318,6 +342,14 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             mov edx, dword ptr [ebx + {state_rva + PAD_ID}]
             mov dword ptr [ebx + {state_rva + CONSUMED_START}], edx
         """
+    if arenas_and_discs:
+        from coop_guest_join import BEGIN_GUEST_JOIN
+        prepare_guest = f"""
+            push eax
+            call {code_rva + BEGIN_GUEST_JOIN}
+            pop eax
+        """
+        prepare_figure = ""
 
     poll_hook = f"""
         push ebx
@@ -346,6 +378,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         {prepare_figure}
         {remember_pad}
         {handoff}
+        {prepare_guest}
 
         lea edx, [ebx + {rva(REQUEST_JOIN)}]
         call {call_with_dropin}
@@ -428,14 +461,15 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         test al, al
         jnz blocked
     """
-    choose_figure = ""
+    selected_figure = None
     enter_join = ""
     leave_join = ""
     if arenas_and_discs:
-        from coop_arenas_discs import CHECK_COOP_WORLD, JOINING_COOP_WORLD, choose_world_figure
+        from coop_arenas_discs import CHECK_COOP_WORLD, JOINING_COOP_WORLD
+        from coop_guest_join import SELECTED_FIGURE
         can_join_world = f"call {code_rva + CHECK_COOP_WORLD}"
         block_intro = ""
-        choose_figure = choose_world_figure(code_rva)
+        selected_figure = SELECTED_FIGURE
         enter_join = f"inc dword ptr [ebx + {state_rva + JOINING_COOP_WORLD}]"
         leave_join = f"dec dword ptr [ebx + {state_rva + JOINING_COOP_WORLD}]"
 
@@ -535,10 +569,12 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         (GET_IMAGE_BASE, base_helper),
     )
     if with_figure:
-        functions += figure_hooks(state_rva, choose_figure)
+        functions += figure_hooks(state_rva, selected_figure)
     if with_collection:
         from coop_collection_native import collection_hooks
-        functions += collection_hooks(code_rva, state_rva, strict_slots=strict_slots)
+        functions += collection_hooks(
+            code_rva, state_rva, strict_slots=strict_slots, remember_figure=arenas_and_discs,
+        )
     if isolate_devices:
         from coop_input_devices import device_hook
         functions += (device_hook(code_rva, state_rva, strict_slots=strict_slots, single_pad=single_pad),)
@@ -554,8 +590,12 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     if arenas_and_discs:
         from coop_arenas_discs import arenas_and_discs_hooks
         from coop_camera import camera_hooks
+        from coop_guest_join import BACKGROUND_PAUSE_DEPTH, guest_join_hooks
+        from coop_menu_input import menu_input_hooks
         functions += arenas_and_discs_hooks(code_rva, state_rva)
         functions += camera_hooks(code_rva, state_rva)
+        functions += guest_join_hooks(code_rva, state_rva)
+        functions += menu_input_hooks(code_rva, state_rva + BACKGROUND_PAUSE_DEPTH)
     for offset, source in functions:
         if len(payload) > offset:
             raise ValueError("The assembled hook exceeds its allotted space")
@@ -606,15 +646,24 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         slots.append(DEVICE_POINTER)
         with_collection = True
     if with_collection:
-        from coop_collection_native import POINTERS, CALLS
-        slots.extend(POINTERS)
+        from coop_collection_native import POINTERS, CALLS, READER_SKU
+        if arenas_and_discs:
+            from coop_guest_join import READER_JOIN_COMMAND
+            slots.extend(
+                (site, original, READER_JOIN_COMMAND if target == READER_SKU else target)
+                for site, original, target in POINTERS
+            )
+        else:
+            slots.extend(POINTERS)
         calls = CALLS
         with_figure = True
     if arenas_and_discs:
         from coop_arenas_discs import DISC_POINTERS, ARENA_DISC_CALLS
         from coop_camera import CAMERA_CALLS
-        slots.extend(DISC_POINTERS)
-        calls += ARENA_DISC_CALLS + CAMERA_CALLS
+        from coop_guest_join import GUEST_JOIN_POINTERS
+        from coop_menu_input import MENU_INPUT_CALLS, MENU_INPUT_POINTERS
+        slots.extend(DISC_POINTERS + GUEST_JOIN_POINTERS + MENU_INPUT_POINTERS)
+        calls += ARENA_DISC_CALLS + CAMERA_CALLS + MENU_INPUT_CALLS
     relocations = {
         entry.rva for block in pe.DIRECTORY_ENTRY_BASERELOC
         for entry in block.entries if entry.type == 3
@@ -627,7 +676,7 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
             raise ValueError(f"Unexpected call at {site:#x}")
 
     code_rva = aligned(header.SizeOfImage, header.SectionAlignment)
-    code_pages = 5 if arenas_and_discs else 3 if single_pad else 2 if with_collection else 1
+    code_pages = 6 if arenas_and_discs else 3 if single_pad else 2 if with_collection else 1
     state_rva = code_rva + code_pages * header.SectionAlignment
     payload = build_payload(
         code_rva, state_rva, with_figure=with_figure, with_collection=with_collection,
@@ -646,8 +695,8 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         from coop_player_slot import STATE_SIZE
         state_size = STATE_SIZE
     if arenas_and_discs:
-        from coop_camera import CAMERA_STATE_SIZE
-        state_size = CAMERA_STATE_SIZE
+        from coop_guest_join import GUEST_JOIN_STATE_SIZE
+        state_size = GUEST_JOIN_STATE_SIZE
     state_raw_size = aligned(state_size, header.FileAlignment)
     code_raw = len(original)
     state_raw = code_raw + code_raw_size
@@ -684,7 +733,7 @@ def main():
     parser.add_argument("--collection", action="store_true", help="enable the shared collection and isolate player 2 input")
     parser.add_argument("--isolate-devices", action="store_true", help="detach the keyboard from player 2's controller")
     parser.add_argument("--strict-slots", action="store_true", help="bind the joining controller and support player 2 costumes")
-    parser.add_argument("--arenas-and-discs", action="store_true", help="extend local drop-in and guest discs")
+    parser.add_argument("--arenas-and-discs", action="store_true", help="enable extended co-op and guest character and disc selections")
     parser.add_argument("--single-pad", action="store_true", help="use 1.0 Start-hold behavior with one or more controllers")
     args = parser.parse_args()
     patched = patch_image(

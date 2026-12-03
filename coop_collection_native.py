@@ -154,7 +154,7 @@ def avatar_input_hooks(code_rva, state_rva):
     )
 
 
-def collection_hooks(code_rva, state_rva, *, strict_slots=False):
+def collection_hooks(code_rva, state_rva, *, strict_slots=False, remember_figure=False):
     get_base = code_rva + GET_IMAGE_BASE
     peer = code_rva + PEER
     peer_mapper = code_rva + PEER_MAPPER
@@ -482,6 +482,11 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False):
         jmp {rva(CHANGE_AVATAR)}
     """
 
+    record_selection = ""
+    if remember_figure:
+        from coop_guest_join import SELECTED_FIGURE
+        record_selection = f"mov dword ptr [ebx + {state_rva + SELECTED_FIGURE}], edi"
+
     # Only replace a tag that this mod created. Reviving may reattach the
     # same figure. Restore the previous figure if adding the new tag fails.
     swap_figure = f"""
@@ -540,6 +545,7 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False):
 
     place_replacement:
         {place_figure_asm(state_rva)}
+        {record_selection}
         mov dword ptr [ebx + {joined}], 1
         mov eax, 1
         ret

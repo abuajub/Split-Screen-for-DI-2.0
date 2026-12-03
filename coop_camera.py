@@ -7,7 +7,7 @@ from coop_arenas_discs import ARENA_DISC_STATE_SIZE, FIND_ACTOR_COMPONENT, IS_TR
 from coop_collection_native import PEER
 
 CAMERA_TICK = 0x3F80
-GET_AVATAR_POSITION = 0x4300
+GET_AVATAR_POSITION = 0x4320
 RECORD_CAMERA = 0x4380
 FORGET_CAMERA = 0x43F0
 BIND_SHARED_VIEW = 0x4470
@@ -15,6 +15,11 @@ SIDE_FOCAL_POINT = 0x45C0
 SHARED_TARGET_TRANSFORM = 0x4620
 WRITE_SHARED_FOCUS = 0x4680
 FOLLOW_SHARED_CAMERA = 0x46D0
+RECORD_DUNGEON_CAMERA = 0x47A0
+FORGET_DUNGEON_CAMERA = 0x4800
+SELECT_DUNGEON_CAMERA = 0x4840
+SELECT_HUB_CAMERA = 0x4910
+SHARED_INVITE_VIEWPORT = 0x4A60
 
 SHARED_SCREEN_OWNER = ARENA_DISC_STATE_SIZE
 PLAYER_CAMERA_RIGS = SHARED_SCREEN_OWNER + 4
@@ -25,13 +30,17 @@ SHARED_CAMERA_PUSHED = SHARED_CAMERA_VIEW + 4
 SHARED_CAMERA_FOCUS = SHARED_CAMERA_PUSHED + 4
 SHARED_CAMERA_TARGET = SHARED_CAMERA_FOCUS + 3 * 4
 SHARED_TOP_DOWN_EYE = SHARED_CAMERA_TARGET + 4
-CAMERA_STATE_SIZE = SHARED_TOP_DOWN_EYE + 4
+DUNGEON_CAMERA_RIGS = SHARED_TOP_DOWN_EYE + 4
+DUNGEON_CAMERA_COMPONENTS = DUNGEON_CAMERA_RIGS + 4 * 4
+SHARED_HUB_ZONE = DUNGEON_CAMERA_COMPONENTS + 4 * 4
+CAMERA_STATE_SIZE = SHARED_HUB_ZONE + 4
 
 PUSH_CAMERA = 0x12EE310
 POP_CAMERA = 0x12EA100
 SIMPLE_CAMERA_COUNTS = 0x1A601C4
 GET_AVATAR_ENTITY = 0x783CE0
 TRANSFORM_COMPONENT_ID = 0x1AB7308
+AVATAR_CAMERA_COMPONENT_ID = 0x1AB5370
 GET_WORLD_POSITION = 0x142C530
 ACTIVE_VIEWPORT_COUNT = 0x1AB75B0
 VIEWPORTS = 0x1AB75B4
@@ -42,6 +51,7 @@ POP_VIEWPORT_CAMERA = 0x14712D0
 GET_FOCAL_POINT = 0x146C390
 GET_TARGET_TRANSFORM = 0x1313E90
 INVERT_CAMERA_TRANSFORM = 0x40F7F0
+PLAYER_VIEWPORT = 0x109A400
 CAMERA_TARGET = 0x78
 FIXED_POSITION_CAMERA_VTABLE = 0x17288EC
 FIXED_CAMERA_EYE = 0x838
@@ -51,6 +61,7 @@ SHARED_CAMERA_NAME = 0x16FFF3C
 STRING_INIT = 0x416D50
 STRING_RELEASE = 0x416C70
 PLAYSET_UNIQUE_ID = 0x17009A4
+IS_DUNGEON_HUB = 0x166ABF0
 
 MERGE_DISTANCE = 12.0
 SPLIT_DISTANCE = 18.0
@@ -64,13 +75,21 @@ BRAVE_PLAYSET_ID = 9
 CAMERA_CALLS = (
     (0xDFAC9F, PUSH_CAMERA, RECORD_CAMERA),
     (0xDCF1CF, POP_CAMERA, FORGET_CAMERA),
+    (0xDE899B, PUSH_CAMERA, RECORD_DUNGEON_CAMERA),
+    (0xDE8A91, POP_CAMERA, FORGET_DUNGEON_CAMERA),
     (0x130B81D, GET_FOCAL_POINT, SIDE_FOCAL_POINT),
     (0x1469D3C, GET_TARGET_TRANSFORM, SHARED_TARGET_TRANSFORM),
     (0x1471C16, INVERT_CAMERA_TRANSFORM, FOLLOW_SHARED_CAMERA),
+    (0xB32318, PLAYER_VIEWPORT, SHARED_INVITE_VIEWPORT),
+    (0xB4AF0E, PLAYER_VIEWPORT, SHARED_INVITE_VIEWPORT),
+    (0xB64195, PLAYER_VIEWPORT, SHARED_INVITE_VIEWPORT),
+    (0xDFEA55, PLAYER_VIEWPORT, SHARED_INVITE_VIEWPORT),
 )
 
 
 def camera_hooks(code_rva, state_rva):
+    from coop_guest_join import PROXY_JOIN_PLAYERS
+
     owner = state_rva + SHARED_SCREEN_OWNER
     player_rigs = state_rva + PLAYER_CAMERA_RIGS
     player_presets = state_rva + PLAYER_CAMERA_PRESETS
@@ -80,6 +99,9 @@ def camera_hooks(code_rva, state_rva):
     focus = state_rva + SHARED_CAMERA_FOCUS
     shared_target = state_rva + SHARED_CAMERA_TARGET
     top_down_eye = state_rva + SHARED_TOP_DOWN_EYE
+    dungeon_rigs = state_rva + DUNGEON_CAMERA_RIGS
+    dungeon_components = state_rva + DUNGEON_CAMERA_COMPONENTS
+    hub_zone = state_rva + SHARED_HUB_ZONE
     active_counts = rva(SIMPLE_CAMERA_COUNTS)
     get_base = code_rva + GET_IMAGE_BASE
     merge_squared = unpack("<I", pack("<f", MERGE_DISTANCE ** 2))[0]
@@ -101,6 +123,7 @@ def camera_hooks(code_rva, state_rva):
         mov dword ptr [ebx + {shared_pushed}], 0
         mov dword ptr [ebx + {shared_target}], 0
         mov dword ptr [ebx + {top_down_eye}], 0
+        mov dword ptr [ebx + {hub_zone}], 0
     check_ready:
         test esi, esi
         jz camera_done
@@ -120,6 +143,8 @@ def camera_hooks(code_rva, state_rva):
         call {code_rva + PEER}
         cmp eax, 4
         jae release_shared
+        cmp esi, dword ptr [ebx + {state_rva + PROXY_JOIN_PLAYERS}]
+        je release_shared
         mov dword ptr [esp + 0x20], eax
         imul eax, eax, 0x48
         mov edx, dword ptr [esi + 0xe8]
@@ -137,6 +162,23 @@ def camera_hooks(code_rva, state_rva):
         test edi, edi
         jz release_shared
 
+        call {code_rva + SELECT_HUB_CAMERA}
+        cmp eax, -1
+        je release_shared
+        test eax, eax
+        jnz use_dungeon_camera
+        mov eax, dword ptr [esp + 0x24]
+        mov ecx, dword ptr [esp + 0x20]
+        call {code_rva + SELECT_DUNGEON_CAMERA}
+        cmp eax, -1
+        je release_shared
+        test eax, eax
+        je simple_camera
+    use_dungeon_camera:
+        mov dword ptr [esp + 0x1c], {DUNGEON_PRESET}
+        mov dword ptr [esp + 0x28], eax
+        jmp check_world
+    simple_camera:
         mov eax, dword ptr [esp + 0x24]
         call refresh_camera
         mov eax, dword ptr [esp + 0x20]
@@ -151,6 +193,7 @@ def camera_hooks(code_rva, state_rva):
         mov dword ptr [esp + 0x1c], edx
         mov edx, dword ptr [ebx + ecx*4 + {player_rigs}]
         mov dword ptr [esp + 0x28], edx
+    check_world:
         mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
         mov eax, dword ptr [ecx + 0x168]
         lea edx, [ebx + {rva(IS_TRANSITION)}]
@@ -527,10 +570,221 @@ def camera_hooks(code_rva, state_rva):
         jmp {rva(INVERT_CAMERA_TRANSFORM)}
     """
 
+    # DungeonCrawlCamera keeps its own per-player rigs. Its activation and
+    # teardown also pass the local player's slot in EDI.
+    record_dungeon = f"""
+        push ebx
+        call {get_base}
+        cmp edi, 4
+        jae dungeon_push
+        mov dword ptr [ebx + edi*4 + {dungeon_components}], ecx
+        mov eax, dword ptr [esp + 8]
+        mov dword ptr [ebx + edi*4 + {dungeon_rigs}], eax
+    dungeon_push:
+        pop ebx
+        jmp {rva(PUSH_CAMERA)}
+    """
+
+    forget_dungeon = f"""
+        push ebx
+        call {get_base}
+        cmp edi, 4
+        jae dungeon_pop
+        cmp dword ptr [ebx + edi*4 + {dungeon_components}], ecx
+        jne dungeon_pop
+        mov eax, dword ptr [esp + 8]
+        cmp dword ptr [ebx + edi*4 + {dungeon_rigs}], eax
+        jne dungeon_pop
+        mov dword ptr [ebx + edi*4 + {dungeon_rigs}], 0
+        mov dword ptr [ebx + edi*4 + {dungeon_components}], 0
+    dungeon_pop:
+        pop ebx
+        jmp {rva(POP_CAMERA)}
+    """
+
+    # Return the main player's rig, zero if neither player has a current
+    # dungeon camera, or -1 if just one has it and the view must stay split.
+    # Compare against live avatar components so a rig can persist across
+    # rooms while an old avatar's rig cannot be reused by its replacement.
+    select_dungeon = f"""
+        push ecx
+        mov edx, edi
+        call live_dungeon_rig
+        pop ecx
+        push eax
+        mov eax, ecx
+        mov edx, ebp
+        call live_dungeon_rig
+        pop edx
+        test eax, eax
+        jz only_primary
+        test edx, edx
+        jz one_dungeon_camera
+        mov eax, edx
+        ret
+    only_primary:
+        test edx, edx
+        jz dungeon_selection_done
+    one_dungeon_camera:
+        mov eax, -1
+    dungeon_selection_done:
+        ret
+    live_dungeon_rig:
+        cmp dword ptr [ebx + eax*4 + {dungeon_rigs}], 0
+        je no_live_rig
+        push eax
+        movzx ecx, word ptr [ebx + {rva(AVATAR_CAMERA_COMPONENT_ID)}]
+        push ecx
+        push edx
+        call {rva(FIND_ACTOR_COMPONENT)}
+        add esp, 8
+        pop ecx
+        cmp eax, dword ptr [ebx + ecx*4 + {dungeon_components}]
+        jne no_live_rig
+        mov eax, dword ptr [ebx + ecx*4 + {dungeon_rigs}]
+        ret
+    no_live_rig:
+        xor eax, eax
+        ret
+    """
+
+    # A level-selection hub can install its camera through the scene rather
+    # than through the players' DungeonCrawlCamera components. Sample both
+    # current viewport rigs before merging and retain the chosen rig until
+    # the players separate or leave the hub.
+    select_hub = f"""
+        push ebp
+        push esi
+        push edi
+        mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
+        mov esi, dword ptr [ecx + 0x168]
+        push 0
+        push 0
+        push esi
+        lea eax, [ebx + {rva(IS_DUNGEON_HUB)}]
+        push eax
+        call {rva(WORLD_PROPERTY_BOOL)}
+        test al, al
+        jz no_hub_camera
+        mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
+        push 0
+        push 0
+        push esi
+        lea eax, [ebx + {rva(PLAYSET_UNIQUE_ID)}]
+        push eax
+        call {rva(WORLD_PROPERTY_INTEGER)}
+        cmp eax, {KYLN_PLAYSET_ID}
+        je check_hub_viewports
+        cmp eax, {BRAVE_PLAYSET_ID}
+        jne no_hub_camera
+    check_hub_viewports:
+        mov eax, dword ptr [ebx + {rva(ACTIVE_VIEWPORT_COUNT)}]
+        cmp eax, 1
+        jne check_split_hub
+        cmp esi, dword ptr [ebx + {hub_zone}]
+        jne hub_stays_split
+        mov eax, dword ptr [ebx + {shared_rig}]
+        test eax, eax
+        jnz hub_selection_done
+        jmp hub_stays_split
+    check_split_hub:
+        cmp eax, 2
+        jne hub_stays_split
+        mov eax, dword ptr [ebx + {rva(VIEWPORTS)}]
+        test eax, eax
+        jz hub_stays_split
+        mov edi, eax
+        mov eax, dword ptr [edi + 0xc]
+        call hub_viewport_rig
+        test eax, eax
+        jz hub_stays_split
+        mov ebp, eax
+        mov eax, dword ptr [edi + 0x1c]
+        call hub_viewport_rig
+        test eax, eax
+        jz hub_stays_split
+        mov ecx, dword ptr [ebx + {rva(CAMERA_MANAGER)}]
+        test ecx, ecx
+        jz hub_stays_split
+        push eax
+        call {rva(GET_CAMERA_RIG)}
+        test eax, eax
+        jz hub_stays_split
+        mov edi, dword ptr [eax]
+        mov ecx, dword ptr [ebx + {rva(CAMERA_MANAGER)}]
+        push ebp
+        call {rva(GET_CAMERA_RIG)}
+        test eax, eax
+        jz hub_stays_split
+        cmp edi, dword ptr [eax]
+        jne hub_stays_split
+        mov dword ptr [ebx + {hub_zone}], esi
+        mov eax, ebp
+        jmp hub_selection_done
+    no_hub_camera:
+        mov dword ptr [ebx + {hub_zone}], 0
+        xor eax, eax
+        jmp hub_selection_done
+    hub_stays_split:
+        mov eax, -1
+    hub_selection_done:
+        pop edi
+        pop esi
+        pop ebp
+        ret
+    hub_viewport_rig:
+        test eax, eax
+        jz no_hub_rig
+        mov eax, dword ptr [eax + 0x160]
+        test eax, eax
+        jz no_hub_rig
+        mov eax, dword ptr [eax + 0x14]
+        test eax, eax
+        jz no_hub_rig
+        cmp dword ptr [eax + 8], 15
+        ja no_hub_rig
+        mov eax, dword ptr [eax + 0xc]
+        ret
+    no_hub_rig:
+        xor eax, eax
+        ret
+    """
+
+    # ChallengeInfo and the lobby screens take separate player and viewport
+    # arguments. Use the live viewport for display and keep the player slot
+    # for the recipient's input and reply.
+    invite_viewport = f"""
+        push ebx
+        call {get_base}
+        cmp ecx, dword ptr [ebx + {owner}]
+        jne stock_invite_viewport
+        cmp dword ptr [ebx + {shared_rig}], 0
+        je stock_invite_viewport
+        cmp dword ptr [ebx + {rva(ACTIVE_VIEWPORT_COUNT)}], 1
+        jne stock_invite_viewport
+        mov eax, dword ptr [esp + 8]
+        cmp eax, 4
+        jae stock_invite_viewport
+        imul eax, eax, 0x48
+        mov edx, dword ptr [ecx + 0xe8]
+        cmp dword ptr [edx + eax + 0xc], 1
+        jne stock_invite_viewport
+        pop ebx
+        xor eax, eax
+        ret 8
+    stock_invite_viewport:
+        pop ebx
+        jmp {rva(PLAYER_VIEWPORT)}
+    """
+
     return (
         (CAMERA_TICK, tick), (GET_AVATAR_POSITION, position),
         (RECORD_CAMERA, record), (FORGET_CAMERA, forget),
         (BIND_SHARED_VIEW, bind_shared_view), (SIDE_FOCAL_POINT, side_focus_hook),
         (SHARED_TARGET_TRANSFORM, shared_target_hook), (WRITE_SHARED_FOCUS, write_focus),
         (FOLLOW_SHARED_CAMERA, follow_shared_camera),
+        (RECORD_DUNGEON_CAMERA, record_dungeon), (FORGET_DUNGEON_CAMERA, forget_dungeon),
+        (SELECT_DUNGEON_CAMERA, select_dungeon),
+        (SELECT_HUB_CAMERA, select_hub),
+        (SHARED_INVITE_VIEWPORT, invite_viewport),
     )

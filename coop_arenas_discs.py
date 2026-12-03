@@ -2,12 +2,12 @@
 """Extend the verified 2.0 game modes and virtual base for the local guest."""
 
 from build_toybox_test import (
-    BLACK_WIDOW, EVENT_BUS, GAME_PLAYERS, GATEWAY, GATEWAY_ADD_TAG, GATEWAY_FIND_TAG,
-    GATEWAY_REMOVE_TAG, GET_IMAGE_BASE, IRON_MAN, IS_TOY_BOX_WORLD, PRIMARY_PLAYER,
+    EVENT_BUS, GAME_PLAYERS, GATEWAY, GATEWAY_ADD_TAG, GATEWAY_FIND_TAG,
+    GATEWAY_REMOVE_TAG, GET_IMAGE_BASE, IS_TOY_BOX_WORLD, PRIMARY_PLAYER,
     WORLD_IS_INTRO, WORLD_PROPERTY_BOOL,
     ZONE_MANAGER, rva,
 )
-from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, PLAYER_OF_AVATAR
+from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, PEER_TAG, PLAYER_OF_AVATAR
 from coop_player_slot import GET_ROUND_COIN, LUA_PUSH_INTEGER, SET_ROUND_COINS, STATE_SIZE
 
 JOINING_COOP_WORLD = STATE_SIZE
@@ -15,11 +15,11 @@ GUEST_ROUND = STATE_SIZE + 4
 GUEST_HEX = GUEST_ROUND + 12
 ACTIVE_ROUND = GUEST_HEX + 12
 ROUND_GATEWAY = ACTIVE_ROUND + 12
-ARENA_DISC_STATE_SIZE = ROUND_GATEWAY + 4
+ACTIVE_HEX = ROUND_GATEWAY + 4
+ARENA_DISC_STATE_SIZE = ACTIVE_HEX + 12
 
 CHECK_COOP_WORLD = 0x2800
 JOIN_WORLD_TYPE = 0x2900
-SELECT_FIGURE = 0x2980
 GET_GUEST_ROUND = 0x2B00
 SET_GUEST_ROUND = 0x2C00
 GET_GUEST_HEX = 0x2D00
@@ -37,20 +37,16 @@ LOCAL_COMBAT_PAIR = 0x3900
 ARENA_TEAM_RELATION = 0x3A40
 ARENA_FRIENDLY_TARGET = 0x3B80
 ARENA_FRIENDLY_FIRE = 0x3C00
+GUEST_HAS_FIGURE = 0x3D00
+SYNC_HEX_OWNER = 0x3D80
+AVAILABLE_GUEST_HEX = 0x3E80
 
 IS_PLAYSET = 0x15E0AF8
 IS_CRAWL = 0x165CDC4
 IS_DEFENSE = 0x165CDB4
 IS_SKIRMISH = 0x167F210
 IS_TRANSITION = 0x15DE498
-PLAYSET_PROPERTIES = 0x16FF6C4
-WORLD_PROPERTY_STRING = 0x10B4C30
 WORLD_PROPERTY_INTEGER = 0x10B4B10
-WORLD_FIGURE_FAMILY = 0x15BDE84
-STRING_COMPARE = 0x42C06F
-EMPTY_STRING = 0x159C934
-STITCH = 1000118
-MERIDA = 1000119
 
 SET_HEX_COINS = 0xB5FB90
 GET_HEX_COIN = 0xB2F0C0
@@ -105,15 +101,6 @@ ARENA_DISC_CALLS = (
 )
 
 
-def choose_world_figure(code_rva):
-    return f"""
-        call {code_rva + SELECT_FIGURE}
-        mov edi, eax
-        test edi, edi
-        jz figure_unavailable
-    """
-
-
 def arenas_and_discs_hooks(code_rva, state_rva):
     get_base = code_rva + GET_IMAGE_BASE
     peer = code_rva + PEER
@@ -122,6 +109,9 @@ def arenas_and_discs_hooks(code_rva, state_rva):
     guest_hex = state_rva + GUEST_HEX
     active_round = state_rva + ACTIVE_ROUND
     round_gateway = state_rva + ROUND_GATEWAY
+    active_hex = state_rva + ACTIVE_HEX
+    guest_has_figure = code_rva + GUEST_HAS_FIGURE
+    available_guest_hex = code_rva + AVAILABLE_GUEST_HEX
     marker = GUEST_DISC_UID_HIGH
 
     def world_flag(flag):
@@ -185,93 +175,7 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         jmp {rva(IS_TOY_BOX_WORLD)}
     """
 
-    def select_pair(label, first, second):
-        return f"""
-        {label}:
-            mov edi, {first}
-            mov ebp, {second}
-            jmp find_free_sku
-        """
-
-    select_figure = f"""
-        push edi
-        push ebp
-        mov edi, dword ptr [ebx + {rva(ZONE_MANAGER)}]
-        mov ebp, dword ptr [edi + 0x168]
-        {world_flag(IS_PLAYSET)}
-        jz non_playset
-        lea eax, [ebx + {rva(EMPTY_STRING)}]
-        push eax
-        push 0
-        push ebp
-        lea eax, [ebx + {rva(PLAYSET_PROPERTIES)}]
-        push eax
-        mov ecx, edi
-        call {rva(WORLD_PROPERTY_STRING)}
-        test eax, eax
-        jz no_free_sku
-        mov ebp, eax
-        lea eax, [ebx + {rva(0x1667208)}]
-        push eax
-        push ebp
-        call {rva(STRING_COMPARE)}
-        add esp, 8
-        test eax, eax
-        jz guardians_pair
-        lea eax, [ebx + {rva(0x16671FC)}]
-        push eax
-        push ebp
-        call {rva(STRING_COMPARE)}
-        add esp, 8
-        test eax, eax
-        jz spider_pair
-        lea eax, [ebx + {rva(0x1667214)}]
-        push eax
-        push ebp
-        call {rva(STRING_COMPARE)}
-        add esp, 8
-        test eax, eax
-        jne no_free_sku
-
-        {select_pair("avengers_pair", 1000103, 1000110)}
-        {select_pair("guardians_pair", 1000112, 1000105)}
-        {select_pair("spider_pair", 1000115, 1000108)}
-    non_playset:
-        mov ecx, edi
-        push 0
-        push 0
-        push ebp
-        lea eax, [ebx + {rva(WORLD_FIGURE_FAMILY)}]
-        push eax
-        call {rva(WORLD_PROPERTY_INTEGER)}
-        cmp eax, 3
-        je disney_pair
-        {select_pair("toybox_pair", IRON_MAN, BLACK_WIDOW)}
-        {select_pair("disney_pair", STITCH, MERIDA)}
-    find_free_sku:
-        push 0
-        push edi
-        mov ecx, esi
-        call {rva(GATEWAY_FIND_TAG)}
-        test eax, eax
-        jz sku_found
-        mov edi, ebp
-        push 0
-        push edi
-        mov ecx, esi
-        call {rva(GATEWAY_FIND_TAG)}
-        test eax, eax
-        jz sku_found
-    no_free_sku:
-        xor edi, edi
-    sku_found:
-        mov eax, edi
-        pop ebp
-        pop edi
-        ret
-    """
-
-    def get_coin(original, desired, valid_slots):
+    def get_coin(original, desired, read_active):
         return f"""
             push ebx
             push esi
@@ -298,9 +202,20 @@ def arenas_and_discs_hooks(code_rva, state_rva):
             push esi
             call {rva(LUA_CHECK_PLAYER)}
             add esp, 8
-            cmp eax, {valid_slots}
+            cmp eax, 3
             jae no_coin
-            mov eax, dword ptr [ebx + eax*4 + {desired}]
+            push eax
+            push esi
+            call {rva(LUA_GET_TOP)}
+            add esp, 4
+            pop edx
+            cmp eax, 3
+            jae get_active
+            mov eax, dword ptr [ebx + edx*4 + {desired}]
+            jmp push_coin
+        get_active:
+            {read_active}
+        push_coin:
             push eax
             push esi
             call {rva(LUA_PUSH_INTEGER)}
@@ -394,59 +309,30 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         push ebp
         mov esi, ecx
         call {get_base}
-        call {peer}
-        cmp eax, 4
-        jb try_merge
         xor eax, eax
-        mov dword ptr [ebx + {guest_hex}], eax
-        mov dword ptr [ebx + {guest_hex + 4}], eax
-        mov dword ptr [ebx + {guest_hex + 8}], eax
-        mov dword ptr [ebx + {guest_round}], eax
-        mov dword ptr [ebx + {guest_round + 4}], eax
-        mov dword ptr [ebx + {guest_round + 8}], eax
-        jmp tick_stock
-    try_merge:
+        mov dword ptr [ebx + {active_hex}], eax
+        mov dword ptr [ebx + {active_hex + 4}], eax
+        mov dword ptr [ebx + {active_hex + 8}], eax
+        call {guest_has_figure}
+        test eax, eax
+        jz tick_stock
         push dword ptr [esi + 0x44]
         push dword ptr [esi + 0x40]
         push dword ptr [esi + 0x3c]
         xor edi, edi
-        xor ebp, ebp
-    host_coins:
-        mov eax, dword ptr [esp + edi*4]
+    merge_hex_slot:
+        mov ecx, esi
+        mov edx, edi
+        call {available_guest_hex}
         test eax, eax
-        jz next_host_coin
-        mov dword ptr [esi + ebp*4 + 0x3c], eax
-        inc ebp
-    next_host_coin:
+        jz next_hex_slot
+        mov dword ptr [esi + edi*4 + 0x3c], eax
+        mov dword ptr [ebx + edi*4 + {active_hex}], eax
+    next_hex_slot:
         inc edi
         cmp edi, 3
-        jb host_coins
-        xor edi, edi
-    guest_coins:
-        cmp ebp, 3
-        jae update_merged
-        mov eax, dword ptr [ebx + edi*4 + {guest_hex}]
-        test eax, eax
-        jz next_guest_coin
-        cmp eax, dword ptr [esp]
-        je next_guest_coin
-        cmp eax, dword ptr [esp + 4]
-        je next_guest_coin
-        cmp eax, dword ptr [esp + 8]
-        je next_guest_coin
-        mov dword ptr [esi + ebp*4 + 0x3c], eax
-        inc ebp
-    next_guest_coin:
-        inc edi
-        cmp edi, 3
-        jb guest_coins
-    empty_tail:
-        cmp ebp, 3
-        jae update_merged
-        mov dword ptr [esi + ebp*4 + 0x3c], 0
-        inc ebp
-        jmp empty_tail
-    update_merged:
+        jb merge_hex_slot
+        call {code_rva + SYNC_HEX_OWNER}
         mov ecx, esi
         call {rva(UPDATE_READER_TAGS)}
         pop dword ptr [esi + 0x3c]
@@ -454,6 +340,7 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         pop dword ptr [esi + 0x44]
         jmp tick_round
     tick_stock:
+        call {code_rva + SYNC_HEX_OWNER}
         mov ecx, esi
         call {rva(UPDATE_READER_TAGS)}
     tick_round:
@@ -471,8 +358,37 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         ret
     """
 
+    # Read effective ownership directly from the requested positions, so
+    # a collection opened while paused need not wait for a reader tick.
+    read_guest_hex_slot = f"""
+        push edx
+        call {guest_has_figure}
+        pop edx
+        test eax, eax
+        jz push_coin
+        mov ecx, dword ptr [esp]
+        call {available_guest_hex}
+    """
+    available_hex = f"""
+        cmp dword ptr [ecx + edx*4 + 0x3c], 0
+        jne no_guest_hex
+        mov eax, dword ptr [ebx + edx*4 + {guest_hex}]
+        cmp eax, dword ptr [ecx + 0x3c]
+        je no_guest_hex
+        cmp eax, dword ptr [ecx + 0x40]
+        je no_guest_hex
+        cmp eax, dword ptr [ecx + 0x44]
+        je no_guest_hex
+        ret
+    no_guest_hex:
+        xor eax, eax
+        ret
+    """
+
     update_round = f"""
         push esi
+        call {guest_has_figure}
+        push eax
         xor edi, edi
         mov esi, dword ptr [ebx + {rva(GATEWAY)}]
         cmp esi, dword ptr [ebx + {round_gateway}]
@@ -496,12 +412,17 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         call {rva(GATEWAY_FIND_TAG)}
         test eax, eax
         jz clear_missing
+        cmp dword ptr [esp], 0
+        je remove_round
+        call host_uses_round
+        je remove_round
         cmp ebp, dword ptr [ebx + {guest_round}]
         je next_live_coin
         cmp ebp, dword ptr [ebx + {guest_round + 4}]
         je next_live_coin
         cmp ebp, dword ptr [ebx + {guest_round + 8}]
         je next_live_coin
+    remove_round:
         push {marker}
         push ebp
         mov ecx, esi
@@ -514,11 +435,15 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         inc edi
         cmp edi, 3
         jb live_coins
+        cmp dword ptr [esp], 0
+        je round_idle
         xor edi, edi
     choose_round:
         mov ebp, dword ptr [ebx + edi*4 + {guest_round}]
         test ebp, ebp
         jz next_round
+        call host_uses_round
+        je next_round
         cmp ebp, dword ptr [ebx + {active_round}]
         je next_round
         cmp ebp, dword ptr [ebx + {active_round + 4}]
@@ -570,11 +495,23 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         mov dword ptr [ebx + edi*4 + {active_round}], ebp
     round_changed:
         mov eax, 1
-        pop esi
-        ret
+        jmp round_done
     round_idle:
         xor eax, eax
+    round_done:
+        add esp, 4
         pop esi
+        ret
+    host_uses_round:
+        mov ecx, dword ptr [esp + 8]
+        cmp ebp, dword ptr [ecx + 0x58]
+        je host_round_checked
+        cmp ebp, dword ptr [ecx + 0x5c]
+        je host_round_checked
+        cmp ebp, dword ptr [ecx + 0x60]
+        je host_round_checked
+        cmp ebp, dword ptr [ecx + 0x64]
+    host_round_checked:
         ret
     """
 
@@ -584,11 +521,11 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         push ebx
         call {get_base}
         mov eax, dword ptr [esp + 0x10]
-        cmp eax, dword ptr [ebx + {guest_hex}]
+        cmp eax, dword ptr [ebx + {active_hex}]
         je tag_guest
-        cmp eax, dword ptr [ebx + {guest_hex + 4}]
+        cmp eax, dword ptr [ebx + {active_hex + 4}]
         je tag_guest
-        cmp eax, dword ptr [ebx + {guest_hex + 8}]
+        cmp eax, dword ptr [ebx + {active_hex + 8}]
         jne add_hex_stock
     tag_guest:
         mov dword ptr [esp + 0xc], {marker}
@@ -839,12 +776,78 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         jmp {rva(SAME_TEAM)}
     """
 
+    # Keep the saved arrays while the guest is away. Only put their discs on
+    # the virtual base once the guest has an actual figure in slot 1.
+    disc_guest = f"""
+        call {peer}
+        cmp eax, 4
+        jae no_guest_figure
+        jmp {code_rva + PEER_TAG}
+    no_guest_figure:
+        xor eax, eax
+        ret
+    """
+
+    # The stock tray compares only SKUs. If a disc changes owners without
+    # leaving the desired tray, remove its old UID so stock can add it again.
+    sync_hex_owner = f"""
+        cmp dword ptr [esi + 0x68], 0
+        jg hex_sync_done
+        cmp dword ptr [ebx + {rva(EVENT_BUS)}], 0
+        je hex_sync_done
+        mov ecx, dword ptr [ebx + {rva(GATEWAY)}]
+        test ecx, ecx
+        jz hex_sync_done
+        xor edi, edi
+    check_hex_slot:
+        mov ebp, dword ptr [esi + edi*4 + 0x30]
+        test ebp, ebp
+        jz next_hex_slot
+        cmp ebp, dword ptr [esi + 0x3c]
+        je choose_hex_uid
+        cmp ebp, dword ptr [esi + 0x40]
+        je choose_hex_uid
+        cmp ebp, dword ptr [esi + 0x44]
+        jne next_hex_slot
+    choose_hex_uid:
+        mov edx, {marker}
+        cmp ebp, dword ptr [ebx + {active_hex}]
+        je old_uid_is_host
+        cmp ebp, dword ptr [ebx + {active_hex + 4}]
+        je old_uid_is_host
+        cmp ebp, dword ptr [ebx + {active_hex + 8}]
+        jne find_old_uid
+    old_uid_is_host:
+        xor edx, edx
+    find_old_uid:
+        push edx
+        push edx
+        push ebp
+        mov ecx, dword ptr [ebx + {rva(GATEWAY)}]
+        call {rva(GATEWAY_FIND_TAG)}
+        pop edx
+        test eax, eax
+        jz next_hex_slot
+        push edx
+        push ebp
+        mov ecx, dword ptr [ebx + {rva(GATEWAY)}]
+        call {rva(GATEWAY_REMOVE_TAG)}
+        mov dword ptr [esi + edi*4 + 0x30], 0
+        mov dword ptr [esi + 0x68], 5
+        jmp hex_sync_done
+    next_hex_slot:
+        inc edi
+        cmp edi, 3
+        jb check_hex_slot
+    hex_sync_done:
+        ret
+    """
+
     return (
         (CHECK_COOP_WORLD, check_world), (JOIN_WORLD_TYPE, join_world_type),
-        (SELECT_FIGURE, select_figure),
-        (GET_GUEST_ROUND, get_coin(GET_ROUND_COIN, guest_round, 3)),
+        (GET_GUEST_ROUND, get_coin(GET_ROUND_COIN, guest_round, f"mov eax, dword ptr [ebx + edx*4 + {active_round}]")),
         (SET_GUEST_ROUND, set_coins(SET_ROUND_COINS, guest_round, 3000165, 3000193)),
-        (GET_GUEST_HEX, get_coin(GET_HEX_COIN, guest_hex, 3)),
+        (GET_GUEST_HEX, get_coin(GET_HEX_COIN, guest_hex, read_guest_hex_slot)),
         (SET_GUEST_HEX, set_coins(SET_HEX_COINS, guest_hex, 4000000, 4999999)),
         (READER_UPDATE, update_reader), (UPDATE_ROUND, update_round),
         (HEX_ADD_TAG, hex_add), (HEX_REMOVE_TAG, hex_remove),
@@ -855,4 +858,6 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         (ARENA_TEAM_RELATION, arena_team_relation),
         (ARENA_FRIENDLY_TARGET, allow_player_duel(FRIENDLY_TARGET, 4)),
         (ARENA_FRIENDLY_FIRE, allow_player_duel(FRIENDLY_FIRE, 8)),
+        (GUEST_HAS_FIGURE, disc_guest), (SYNC_HEX_OWNER, sync_hex_owner),
+        (AVAILABLE_GUEST_HEX, available_hex),
     )

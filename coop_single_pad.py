@@ -26,6 +26,9 @@ PAUSE_GUARD = 0x2780
 
 PAD_RELEASED = 0x49EF00
 PAUSE_ACTION = 0xCEF100
+XINPUT_GET_STATE = 0x1034EB6
+XINPUT_STATE_SIZE = 16
+XINPUT_START_MASK = 0x0010
 START_BUTTON = 13
 HOLD_MS = 1000
 JOIN_TIMEOUT_MS = 15000
@@ -54,13 +57,13 @@ def single_pad_hooks(code_rva, state_rva):
     get_base = code_rva + GET_IMAGE_BASE
     players = rva(GAME_PLAYERS)
 
-    # As in 1.0, track a continuous Start press separately for each device.
-    # 2.0 can bind P1 directly to XInput, so a hold on that pad also requests
-    # a handoff to P2 and gives P1 the keyboard device.
+    # The game filters and synthesizes its own Start state when changing input
+    # modes. Read the same XInput source as its Windows driver so those changes
+    # cannot restart the hold or mistake a synthetic press for a local guest.
     choose = f"""
         push edi
         push ebp
-        sub esp, 16
+        sub esp, {16 + XINPUT_STATE_SIZE}
         mov dword ptr [ebx + {request}], 0
         cmp dword ptr [ebx + {driver}], 0
         jne clear_holds
@@ -90,6 +93,16 @@ def single_pad_hooks(code_rva, state_rva):
         cmp eax, 4
         jae skip_device
         push eax
+        lea ecx, [esp + 20]
+        push ecx
+        push eax
+        call {rva(XINPUT_GET_STATE)}
+        test eax, eax
+        pop eax
+        jnz clear_device
+        test word ptr [esp + 20], {XINPUT_START_MASK}
+        jz clear_device
+        push eax
         push ebp
         mov ecx, esi
         call {rva(SLOT_FOR_DEVICE)}
@@ -100,10 +113,6 @@ def single_pad_hooks(code_rva, state_rva):
         cmp edx, dword ptr [esp]
         jne clear_device
     eligible_device:
-        cmp byte ptr [edi + 0x27], 0
-        je clear_device
-        cmp byte ptr [edi + 0x26], 0
-        je begin_hold
         cmp dword ptr [ebx + eax*4 + {hold_device}], edi
         jne begin_hold
         cmp dword ptr [ebx + eax*4 + {hold_fired}], 0
@@ -152,7 +161,7 @@ def single_pad_hooks(code_rva, state_rva):
     no_request:
         mov eax, -1
     choice_done:
-        add esp, 16
+        add esp, {16 + XINPUT_STATE_SIZE}
         pop ebp
         pop edi
         ret

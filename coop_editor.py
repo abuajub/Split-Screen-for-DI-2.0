@@ -1,14 +1,19 @@
 """Run the shared local map editor on the primary render viewport."""
 
-from build_toybox_test import EVENT_BUS, FRONTEND_LAYER, GAME_PLAYERS, GET_IMAGE_BASE, INPUT_DRIVER, PRIMARY_PLAYER, ZONE_MANAGER, rva
+from struct import pack, unpack
+
+from build_toybox_test import (
+    CHECK_WORLD, EVENT_BUS, FRONTEND_LAYER, GAME_PLAYERS, GET_IMAGE_BASE, INPUT_DRIVER, PRIMARY_PLAYER,
+    WINDOWS_INPUT_VTABLE, XINPUT_DEVICE_VTABLE, ZONE_MANAGER, rva,
+)
 from coop_camera import (
     ACTIVE_VIEWPORT_COUNT, ADD_SHARED_SCREEN_REQUEST, CAMERA_TICK, PLAYER_VIEWPORT,
     REMOVE_SHARED_SCREEN_REQUEST, SHARED_SCREEN_OWNER, VIEWPORTS,
     STRING_INIT, STRING_RELEASE,
 )
-from coop_collection_native import PLAYER_OF_AVATAR
-from coop_menu_input import GET_AVATAR_EDITOR, GET_OBJECT_EDITOR, READ_MENU_GAMEPAD
-from coop_single_pad import GAME_USES_WIN32_CONTROLS
+from coop_collection_native import PEER, PLAYER_OF_AVATAR
+from coop_menu_input import COMPARE_STRINGS, GET_AVATAR_EDITOR, GET_OBJECT_EDITOR, READ_MENU_GAMEPAD
+from coop_single_pad import CHOOSE_PAD, FIND_PRIMARY_INPUT, GAME_USES_WIN32_CONTROLS, HANDOFF_DRIVER, HANDOFF_JOINED
 
 
 OPEN_SHARED_EDITOR = 0x6800
@@ -26,6 +31,9 @@ BIND_EDITOR_CAMERA = 0x6F60
 DETACH_EDITOR_COMPONENTS = 0x7630
 EDITOR_MOUSE_DEVICE = 0x7000
 EDITOR_CAMERA_AXIS = 0x70D0
+EDITOR_CAMERA_GAMEPAD = 0x3200
+EDITOR_CAMERA_CALIBRATION = 0x3EB0
+EDITOR_CAMERA_CALIBRATION_VALUES = 0x3F50
 EDITOR_MOUSE_POINTER = 0x71B0
 EDITOR_BUTTON_DOWN = 0x7350
 EDITOR_BUTTON_UP = 0x73B0
@@ -40,6 +48,16 @@ QUEUE_GUEST_VISIBILITY = 0x7960
 RESTORE_GUEST_VISIBILITY = 0x7A20
 GET_RENDER_SCENE = 0x7BC0
 RESTORE_NODE_VISIBILITY = 0x7C00
+EDITOR_BLOCKS_JOIN = 0x7F30
+GUARDED_EDITOR_OPEN = 0x7F80
+JOIN_BLOCKS_EDITOR = 0x4B20
+EDITOR_RIBBON_OPEN = 0x4BE0
+GUARD_EDITOR_MODE = 0x4C40
+QUEUE_JOIN_ON_EDITOR_OPEN = 0x4D00
+EDITOR_BUTTON_ICONS = 0x4D80
+EDITOR_BUTTON_LABELS = 0x4E30
+REMEMBER_EDITOR_ICONS = 0x4FA0
+EDITOR_ARROW_ICONS = 0x7DE0
 
 EDITOR_PLAYERS = 0
 EDITOR_AVATAR = 4
@@ -53,9 +71,16 @@ GUEST_VISIBILITY_PLAYERS = 32
 GUEST_VISIBILITY_ZONE = 36
 GUEST_VISIBILITY_SLOT = 40
 GUEST_VISIBILITY_TICKS = 44
-EDITOR_STATE_SIZE = 48
+EDITOR_OPEN_DEPTH = 48
+EDITOR_ICON_MODE = 52
+EDITOR_STATE_SIZE = 56
+
+EDITOR_KEYBOARD_ICONS = 1
+EDITOR_GAMEPAD_ICONS = 2
 
 OPEN_EDITOR = 0xEF5400
+SET_EDITOR_MODE = 0xEDDBC0
+FIND_PLAYER_SCREEN = 0x1240C40
 CLOSE_EDITOR = 0xEFC920
 EDITOR_REQUEST_NAME = 0x16621BC  # RumpusEditorModeObject
 FIND_OTHER_LOCAL_PLAYER = 0x109A590
@@ -91,9 +116,19 @@ KEY_UNBOUND = 0x69
 WORLD_SERVICES = 0x1A5C770
 OBJECT_EDITOR_SERVICE_ID = 0x1A6093C
 FIND_WORLD_SERVICE = 0xC34000
-FIND_PLAYER_SCREEN = 0x1240C40
 DISPATCH_SCREEN_INPUT = 0x1241A90
 RIBBON_SCREEN_NAME = 0x165D1B4  # RibbonToyBox
+
+# Localization keys used by the Toy Box ribbon's Lua legends and movies.
+RIBBON_NAVIGATION_LABEL = b"button_dpad_large\0"
+RIBBON_BUTTON_LABELS = (
+    "Legend_Place", "Legend_Place_Exit", "Legend_Place_Undo",
+    "Legend_Place_PurchaseY", "Legend_Place_Select", "Legend_place_Delete",
+    "Legend_Place_Sell", "Legend_Place_MoveRotate", "Legend_Place_Spark",
+    "Legend_AddFavorite", "Legend_RemoveFavorite", "Legend_Info", "Legend_Summon",
+    "Btn_Legend_StartWave",
+    "button_filter", "button_keyZ", "button_left", "stick_left",
+)
 
 # Lua registrations for the editor ribbon's controller commands. The native
 # handlers cache an XInput device in the virtual controller at offset 0xc.
@@ -107,6 +142,9 @@ EDITOR_POINTERS = (
 EDITOR_CALLS = tuple(
     (site, OPEN_EDITOR, OPEN_SHARED_EDITOR)
     for site in (0xB4D8C4, 0xB50611, 0xB532AA, 0xB5B794, 0xCDED2D)
+) + (
+    (0xB50632, SET_EDITOR_MODE, GUARD_EDITOR_MODE),
+    (0xB5B7B5, SET_EDITOR_MODE, GUARD_EDITOR_MODE),
 ) + tuple(
     (site, CLOSE_EDITOR, CLOSE_SHARED_EDITOR)
     for site in (0xB4AB47, 0xB4DA24)
@@ -158,7 +196,13 @@ EDITOR_INLINE_CALLS = tuple(
 ) + ((0xF3A64A, bytes.fromhex("8b4b108b56048be88b430c"), EDITOR_CAMERA_AXIS),)
 
 
-def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
+def shared_editor_hooks(code_rva, state_rva, editor_state_rva, *, camera_y_calibration=None):
+    from coop_arenas_discs import JOINING_COOP_WORLD
+    from coop_guest_join import (
+        IS_GUEST_SPAWNING, JOIN_REQUEST_PENDING, PROXY_JOIN_PLAYERS, QUEUED_GUEST_PAD,
+        QUEUED_GUEST_PLAYERS, QUEUED_GUEST_ZONE,
+    )
+
     base = code_rva + GET_IMAGE_BASE
     active_players = editor_state_rva + EDITOR_PLAYERS
     avatar = editor_state_rva + EDITOR_AVATAR
@@ -176,6 +220,170 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
     zone_manager = rva(ZONE_MANAGER)
     viewport_count = rva(ACTIVE_VIEWPORT_COUNT)
     viewport_owner = state_rva + SHARED_SCREEN_OWNER
+    open_depth = editor_state_rva + EDITOR_OPEN_DEPTH
+    icon_mode = editor_state_rva + EDITOR_ICON_MODE
+    join_scope = state_rva + JOINING_COOP_WORLD
+
+    # Query the existing editor service without creating it. Its list also
+    # covers the single-player Spark and object editors.
+    blocks_join = f"""
+        mov eax, dword ptr [ebx + {open_depth}]
+        or eax, dword ptr [ebx + {closing}]
+        jnz opening
+        mov ecx, dword ptr [ebx + {rva(WORLD_SERVICES)}]
+        test ecx, ecx
+        jz editor_inactive
+        movzx eax, word ptr [ebx + {rva(OBJECT_EDITOR_SERVICE_ID)}]
+        push eax
+        call {rva(FIND_WORLD_SERVICE)}
+        test eax, eax
+        jz editor_inactive
+        cmp dword ptr [eax + 0xc], 0
+        jne opening
+    editor_inactive:
+        jmp {code_rva + EDITOR_RIBBON_OPEN}
+    opening:
+        mov eax, 1
+        ret
+    """
+
+    # The front end can retain the ribbon while its editor component is
+    # switching modes. Keep drop-in behind the visible editor in that gap.
+    ribbon_open = f"""
+        mov ecx, dword ptr [ebx + {players}]
+        test ecx, ecx
+        jz no_ribbon
+        call {rva(PRIMARY_PLAYER)}
+        cmp eax, 4
+        jae no_ribbon
+        mov ecx, dword ptr [ebx + {rva(FRONTEND_LAYER)}]
+        test ecx, ecx
+        jz no_ribbon
+        push 0
+        push eax
+        lea eax, [ebx + {rva(RIBBON_SCREEN_NAME)}]
+        push eax
+        call {rva(FIND_PLAYER_SCREEN)}
+        test eax, eax
+        setne al
+        movzx eax, al
+        ret
+    no_ribbon:
+        xor eax, eax
+        ret
+    """
+
+    # Preserve the lock across native callbacks that run during editor setup.
+    guarded_open = f"""
+        push ebx
+        call {base}
+        inc dword ptr [ebx + {open_depth}]
+        push ecx
+        call {code_rva + QUEUE_JOIN_ON_EDITOR_OPEN}
+        pop ecx
+        push dword ptr [esp + 12]
+        push dword ptr [esp + 12]
+        call {rva(OPEN_EDITOR)}
+        dec dword ptr [ebx + {open_depth}]
+        pop ebx
+        ret 8
+    """
+
+    # Snapshot Start before the editor can take focus or change input mode.
+    # Start on its own still follows the regular drop-in hold in gameplay.
+    queue_join_on_open = f"""
+        cmp dword ptr [ebx + {open_depth}], 1
+        jne queue_join_done
+        push esi
+        push edi
+        mov esi, dword ptr [ebx + {rva(INPUT_DRIVER)}]
+        test esi, esi
+        jz restore_registers
+        lea eax, [ebx + {rva(WINDOWS_INPUT_VTABLE)}]
+        cmp dword ptr [esi], eax
+        jne restore_registers
+        call {code_rva + CHECK_WORLD}
+        test eax, eax
+        jz restore_registers
+        mov edi, eax
+        mov eax, 1
+        call {code_rva + CHOOSE_PAD}
+        test eax, eax
+        js restore_registers
+        mov ecx, dword ptr [ebx + {zone_manager}]
+        test ecx, ecx
+        jz restore_registers
+        mov edx, dword ptr [ecx + 0x168]
+        mov dword ptr [ebx + {state_rva + QUEUED_GUEST_PLAYERS}], edi
+        mov dword ptr [ebx + {state_rva + QUEUED_GUEST_ZONE}], edx
+        mov eax, dword ptr [esi + eax*4 + 0x41c]
+        mov eax, dword ptr [eax + 0x280]
+        inc eax
+        mov dword ptr [ebx + {state_rva + QUEUED_GUEST_PAD}], eax
+    restore_registers:
+        pop edi
+        pop esi
+    queue_join_done:
+        ret
+    """
+
+    # A local slot can exist before its avatar is ready. Protect the figure
+    # prompt and spawn phase in addition to the earlier controller handoff.
+    join_in_progress = f"""
+        cmp dword ptr [ebx + {join_scope}], 0
+        jne blocks_editor
+        cmp byte ptr [ebx + {state_rva + JOIN_REQUEST_PENDING}], 0
+        jne blocks_editor
+        cmp esi, dword ptr [ebx + {state_rva + PROXY_JOIN_PLAYERS}]
+        je blocks_editor
+        cmp dword ptr [esi + 0x9c], 1
+        jne check_guest_avatar
+        cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], 0
+        je join_ready
+        cmp dword ptr [ebx + {state_rva + HANDOFF_JOINED}], 0
+        je blocks_editor
+    join_ready:
+        xor eax, eax
+        ret
+    check_guest_avatar:
+        call {code_rva + PEER}
+        cmp eax, 4
+        jae join_ready
+        mov ecx, dword ptr [esi + 0xe8]
+        imul edx, eax, 0x48
+        mov edx, dword ptr [ecx + edx + 0x40]
+        test edx, edx
+        jz blocks_editor
+        jmp {code_rva + IS_GUEST_SPAWNING}
+    blocks_editor:
+        mov eax, 1
+        ret
+    """
+
+    # These entry points can switch an existing component into edit mode
+    # without going through the native editor constructor.
+    guard_editor_mode = f"""
+        push ebx
+        push esi
+        push ecx
+        call {base}
+        mov esi, dword ptr [ebx + {players}]
+        test esi, esi
+        jz stock_mode
+        call {code_rva + JOIN_BLOCKS_EDITOR}
+        test eax, eax
+        jz stock_mode
+        pop ecx
+        pop esi
+        pop ebx
+        ret 8
+    stock_mode:
+        pop ecx
+        pop esi
+        pop ebx
+        jmp {rva(SET_EDITOR_MODE)}
+    """
+
 
     # Keep the primary render viewport during the merge. Removing it also
     # removes its scene reference, which is used by per-scene visibility.
@@ -193,6 +401,9 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         mov esi, dword ptr [ebx + {players}]
         test esi, esi
         jz stock_open
+        call {code_rva + JOIN_BLOCKS_EDITOR}
+        test eax, eax
+        jnz ignore_open
         cmp dword ptr [esi + 0x98], 2
         jne stock_open
         cmp dword ptr [esi + 0x9c], 2
@@ -231,6 +442,7 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         mov dword ptr [ebx + {zone}], eax
         mov dword ptr [ebx + {slot}], ebp
         mov dword ptr [ebx + {visibility_ticks}], 0
+        call {code_rva + REMEMBER_EDITOR_ICONS}
         call {code_rva + LOCK_EDITOR_PARTNER}
         cmp dword ptr [ebx + {viewport_owner}], esi
         jne check_viewports
@@ -277,7 +489,7 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         mov ecx, dword ptr [esp]
         push dword ptr [esp + 28]
         push dword ptr [esp + 28]
-        call {rva(OPEN_EDITOR)}
+        call {code_rva + GUARDED_EDITOR_OPEN}
         push eax
         call {code_rva + CHECK_EDITOR_OPEN}
         pop eax
@@ -293,7 +505,7 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         pop edi
         pop esi
         pop ebx
-        jmp {rva(OPEN_EDITOR)}
+        jmp {code_rva + GUARDED_EDITOR_OPEN}
     """
 
     # Finish the native editor while its view and owner are still assigned.
@@ -381,8 +593,94 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         mov dword ptr [ebx + {avatar}], 0
         mov dword ptr [ebx + {partner}], 0
         mov dword ptr [ebx + {moves_view}], 0
+        mov dword ptr [ebx + {icon_mode}], 0
         mov dword ptr [ebx + {closing}], 0
         pop esi
+        ret
+    """
+
+    # On a merged viewport some movie labels are translated using the
+    # primary slot. Match the ribbon's keys and use the opener's saved mode.
+    labels = code_rva + EDITOR_BUTTON_LABELS
+    button_icons = f"""
+        mov edx, dword ptr [ebx + {active_players}]
+        test edx, edx
+        jz stock_icons
+        cmp edx, dword ptr [ebx + {players}]
+        jne stock_icons
+        test eax, eax
+        jz stock_icons
+        cmp byte ptr [eax], 0x40
+        jne read_label
+        inc eax
+    read_label:
+        push esi
+        push edi
+        mov esi, eax
+        lea edi, [ebx + {labels}]
+    next_label:
+        push edi
+        push esi
+        call {rva(COMPARE_STRINGS)}
+        add esp, 8
+        test eax, eax
+        je ribbon_icons
+        xor eax, eax
+        or ecx, -1
+        repne scasb
+        cmp byte ptr [edi], 0
+        jne next_label
+        jmp use_dictionary
+    ribbon_icons:
+        mov eax, dword ptr [ebx + {icon_mode}]
+        cmp eax, {EDITOR_KEYBOARD_ICONS}
+        jne use_dictionary
+        lea edx, [ebx + {labels}]
+        cmp edi, edx
+        jne use_dictionary
+        lea edx, [ebx + {code_rva + EDITOR_ARROW_ICONS}]
+        jmp finish_icons
+    use_dictionary:
+        xor edx, edx
+    finish_icons:
+        pop edi
+        pop esi
+        ret
+    stock_icons:
+        xor eax, eax
+        ret
+    """
+    button_labels = RIBBON_NAVIGATION_LABEL + b"\0".join(
+        label.encode("ascii") for label in RIBBON_BUTTON_LABELS
+    ) + b"\0\0"
+    button_label_data = ".byte " + ", ".join(str(byte) for byte in button_labels)
+    # Both stock dictionaries render this navigation prompt as a D-pad.
+    arrow_icons = "".join(
+        f'<img src="img://cbi_keyArrow{key}" width="14" height="14" vspace="-7"/>'
+        for key in ("Left", "Up", "Down", "Right")
+    ).encode("ascii") + b"\0"
+    arrow_icon_data = ".byte " + ", ".join(str(byte) for byte in arrow_icons)
+
+    # Read the host's input mode before the merge can change focus. The input
+    # driver's last-device method returns true for keyboard or mouse.
+    remember_icons = f"""
+        mov ecx, esi
+        call {rva(PRIMARY_PLAYER)}
+        cmp eax, ebp
+        mov eax, {EDITOR_GAMEPAD_ICONS}
+        jne store_icons
+        mov ecx, dword ptr [ebx + {rva(INPUT_DRIVER)}]
+        mov eax, {EDITOR_KEYBOARD_ICONS}
+        test ecx, ecx
+        jz store_icons
+        mov edx, dword ptr [ecx]
+        call dword ptr [edx + 0xb4]
+        test al, al
+        mov eax, {EDITOR_KEYBOARD_ICONS}
+        jne store_icons
+        mov eax, {EDITOR_GAMEPAD_ICONS}
+    store_icons:
+        mov dword ptr [ebx + {icon_mode}], eax
         ret
     """
 
@@ -858,8 +1156,8 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         jmp {rva(KEYBOARD_TO_AXIS)}
     """
 
-    # The full-screen ribbon still belongs to the opening player. Dispatch
-    # both the main and focused child movies using that logical controller ID.
+    # Match the ribbon being dispatched. In the merged view its native
+    # screen registration can differ from the editor owner's logical slot.
     ribbon_input = f"""
         push ebx
         push esi
@@ -875,15 +1173,17 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         call {rva(PRIMARY_PLAYER)}
         cmp eax, dword ptr [ebx + {slot}]
         je dispatch_ribbon_input
-        mov ecx, dword ptr [ebx + {rva(FRONTEND_LAYER)}]
-        test ecx, ecx
+        cmp byte ptr [esi + 0x114], 0
+        jne dispatch_ribbon_input
+        mov eax, dword ptr [esi + 0xc]
+        test eax, eax
         jz dispatch_ribbon_input
-        push 0
-        push dword ptr [ebx + {slot}]
-        lea eax, [ebx + {rva(RIBBON_SCREEN_NAME)}]
+        lea edx, [ebx + {rva(RIBBON_SCREEN_NAME)}]
+        push edx
         push eax
-        call {rva(FIND_PLAYER_SCREEN)}
-        cmp eax, esi
+        call {rva(COMPARE_STRINGS)}
+        add esp, 8
+        test eax, eax
         jne dispatch_ribbon_input
         mov eax, dword ptr [ebx + {slot}]
         mov dword ptr [esp + 0x18], 1
@@ -1033,26 +1333,76 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         ret
     """
 
-    # Supply the opening player's XInput axes to the stock camera action.
+    # Supply the editing player's XInput axes to the stock camera action.
     # The following native code still applies inversion, sensitivity and
     # camera constraints. Preserve other device types' existing bindings.
+    calibrated_axes = ""
+    camera_calibration_hooks = ()
+    if camera_y_calibration is not None:
+        pad, center, span = camera_y_calibration
+        if not 0 <= pad < 4 or not -1.0 < center < 1.0 or not 0.0 < span <= 1.0:
+            raise ValueError("Invalid editor camera calibration")
+        calibration = code_rva + EDITOR_CAMERA_CALIBRATION
+        values = code_rva + EDITOR_CAMERA_CALIBRATION_VALUES
+        calibrated_axes = f"""
+            cmp dword ptr [eax + 0x280], {pad}
+            jne read_stock_pad
+            call {calibration}
+            jmp axis_resolved
+        read_stock_pad:
+        """
+        # 0x8c and 0x90 are the normalized XInput samples before the game's
+        # paired-axis dead zone. Recenter pitch, then apply a radial dead zone.
+        calibration_code = f"""
+            movss xmm0, dword ptr [eax + 0x8c]
+            movss xmm1, dword ptr [eax + 0x90]
+            subss xmm1, dword ptr [ebx + {values}]
+            mulss xmm1, dword ptr [ebx + {values + 4}]
+            maxss xmm1, dword ptr [ebx + {values + 8}]
+            minss xmm1, dword ptr [ebx + {values + 12}]
+            movaps xmm2, xmm0
+            movaps xmm3, xmm1
+            mulss xmm2, xmm2
+            mulss xmm3, xmm3
+            addss xmm2, xmm3
+            sqrtss xmm2, xmm2
+            comiss xmm2, dword ptr [ebx + {values + 16}]
+            jbe centered_stick
+            movss xmm3, dword ptr [ebx + {values + 20}]
+            mulss xmm3, xmm2
+            minss xmm2, dword ptr [ebx + {values + 12}]
+            subss xmm2, dword ptr [ebx + {values + 16}]
+            divss xmm2, xmm3
+            mulss xmm0, xmm2
+            mulss xmm1, xmm2
+            movd eax, xmm0
+            movd ecx, xmm1
+            ret
+        centered_stick:
+            xor eax, eax
+            xor ecx, ecx
+            ret
+        """
+        dead_zone = 0.12
+        constants = (center, 1.0 / span, -1.0, 1.0, dead_zone, 1.0 - dead_zone)
+        values_source = ".long " + ", ".join(str(unpack("<I", pack("<f", v))[0]) for v in constants)
+        camera_calibration_hooks = (
+            (EDITOR_CAMERA_CALIBRATION, calibration_code), (EDITOR_CAMERA_CALIBRATION_VALUES, values_source),
+        )
+
     camera_axis = f"""
         mov ebp, eax
         push ebx
         call {base}
-        cmp dword ptr [ebx + {active_players}], 0
-        je stock_axis
         cmp dword ptr [ebx + {viewport_count}], 1
         jne stock_axis
-        cmp byte ptr [edi + 0xc], 0
-        je stock_axis
-        mov edx, dword ptr [esi + 4]
-        mov eax, dword ptr [edx + 4]
-        cmp eax, dword ptr [ebx + {avatar}]
-        jne stock_axis
-        mov eax, dword ptr [ebx + {slot}]
-        call {code_rva + READ_MENU_GAMEPAD}
+        call {code_rva + EDITOR_CAMERA_GAMEPAD}
         test eax, eax
+        jz stock_axis
+        {calibrated_axes}
+        mov edx, dword ptr [eax + 0x40]
+        or edx, dword ptr [eax + 0x44]
+        and edx, 0x7fffffff
         jz stock_axis
         mov ecx, dword ptr [eax + 0x44]
         mov eax, dword ptr [eax + 0x40]
@@ -1064,6 +1414,55 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
     axis_resolved:
         mov edx, dword ptr [esi + 4]
         pop ebx
+        ret
+    """
+
+    # The primary player's menu slot may expose the keyboard while the same
+    # player still has a pad. Resolve that pad separately from the local guest.
+    editor_camera_gamepad = f"""
+        mov ecx, dword ptr [ebx + {players}]
+        test ecx, ecx
+        jz no_camera_pad
+        mov edx, dword ptr [esi + 4]
+        mov edx, dword ptr [edx + 4]
+        cmp ecx, dword ptr [ebx + {active_players}]
+        jne solo_camera_owner
+        cmp edx, dword ptr [ebx + {avatar}]
+        jne no_camera_pad
+        call {rva(PRIMARY_PLAYER)}
+        cmp eax, dword ptr [ebx + {slot}]
+        je primary_camera_pad
+        mov eax, dword ptr [ebx + {slot}]
+        jmp {code_rva + READ_MENU_GAMEPAD}
+    solo_camera_owner:
+        cmp dword ptr [ecx + 0x9c], 1
+        jne no_camera_pad
+        push edx
+        call {rva(PLAYER_OF_AVATAR)}
+    primary_camera_pad:
+        cmp eax, 4
+        jae no_camera_pad
+        mov ecx, dword ptr [ebx + {rva(INPUT_DRIVER)}]
+        test ecx, ecx
+        jz no_camera_pad
+        lea edx, [ebx + {rva(WINDOWS_INPUT_VTABLE)}]
+        cmp dword ptr [ecx], edx
+        jne no_camera_pad
+        mov dl, byte ptr [ecx + 0xc5]
+        or dl, byte ptr [ecx + 0xc9]
+        jnz no_camera_pad
+        push esi
+        mov esi, ecx
+        call {code_rva + FIND_PRIMARY_INPUT}
+        pop esi
+        test eax, eax
+        jz no_camera_pad
+        lea edx, [ebx + {rva(XINPUT_DEVICE_VTABLE)}]
+        cmp dword ptr [eax], edx
+        jne no_camera_pad
+        ret
+    no_camera_pad:
+        xor eax, eax
         ret
     """
 
@@ -1150,6 +1549,12 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
     """
     return (
         (OPEN_SHARED_EDITOR, open_editor),
+        (EDITOR_BLOCKS_JOIN, blocks_join), (GUARDED_EDITOR_OPEN, guarded_open),
+        (JOIN_BLOCKS_EDITOR, join_in_progress), (QUEUE_JOIN_ON_EDITOR_OPEN, queue_join_on_open),
+        (EDITOR_BUTTON_ICONS, button_icons), (EDITOR_BUTTON_LABELS, button_label_data),
+        (REMEMBER_EDITOR_ICONS, remember_icons),
+        (EDITOR_ARROW_ICONS, arrow_icon_data),
+        (EDITOR_RIBBON_OPEN, ribbon_open), (GUARD_EDITOR_MODE, guard_editor_mode),
         (CLOSE_SHARED_EDITOR, close_editor),
         (RELEASE_SHARED_EDITOR, release),
         (TICK_SHARED_EDITOR, tick),
@@ -1172,7 +1577,48 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva):
         (RESTORE_NODE_VISIBILITY, restore_node_visibility),
         (EDITOR_MOUSE_DEVICE, mouse_device),
         (EDITOR_CAMERA_AXIS, camera_axis),
+        (EDITOR_CAMERA_GAMEPAD, editor_camera_gamepad),
         (EDITOR_MOUSE_POINTER, mouse_pointer),
         (EDITOR_KEY_STICK_AXIS, key_stick_axis),
         (EDITOR_RIBBON_INPUT, ribbon_input),
-    ) + tuple((offset, ribbon_button(target)) for _, target, offset in EDITOR_POINTERS)
+    ) + camera_calibration_hooks + tuple((offset, ribbon_button(target)) for _, target, offset in EDITOR_POINTERS)
+
+
+def patch_v69_editor_camera(original, *, camera_y_calibration):
+    """Apply the camera hooks to the released v69 binary."""
+    from hashlib import sha256
+
+    import pefile
+    from keystone import KS_ARCH_X86, KS_MODE_32, Ks
+
+    from coop_dungeon_invites import DUNGEON_INVITE_STATE_SIZE
+    from coop_guest_join import GUEST_JOIN_STATE_SIZE
+
+    if sha256(original).hexdigest() != "86c0f60236634f2376ff0dc9304be93ac433239acf1e8dcb7a439462ce61a8bb":
+        raise ValueError("The executable does not match the released v69 build")
+
+    image = pefile.PE(data=original, fast_load=True)
+    sections = {section.Name.rstrip(b"\0"): section for section in image.sections}
+    code = sections[b".di2coop"]
+    state_rva = sections[b".di2data"].VirtualAddress
+    editor_state = state_rva + GUEST_JOIN_STATE_SIZE + DUNGEON_INVITE_STATE_SIZE
+    hooks = dict(shared_editor_hooks(code.VirtualAddress, state_rva, editor_state,
+                                    camera_y_calibration=camera_y_calibration))
+    assembler = Ks(KS_ARCH_X86, KS_MODE_32)
+    patched = bytearray(original)
+    regions = (
+        (EDITOR_CAMERA_GAMEPAD, 0x3300, False),
+        (EDITOR_CAMERA_CALIBRATION, EDITOR_CAMERA_CALIBRATION_VALUES, True),
+        (EDITOR_CAMERA_CALIBRATION_VALUES, 0x3F80, True),
+        (EDITOR_CAMERA_AXIS, EDITOR_MOUSE_POINTER, False),
+    )
+    for offset, limit, expect_padding in regions:
+        start = code.PointerToRawData + offset
+        end = code.PointerToRawData + limit
+        if expect_padding and original[start:end] != b"\xcc" * (end - start):
+            raise ValueError(f"Unexpected data in the camera patch region at {offset:#x}")
+        assembled, _ = assembler.asm(hooks[offset], code.VirtualAddress + offset, as_bytes=True)
+        if len(assembled) > end - start:
+            raise ValueError(f"The camera hook exceeds its reserved space at {offset:#x}")
+        patched[start:end] = assembled.ljust(end - start, b"\xcc")
+    return bytes(patched)

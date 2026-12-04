@@ -102,6 +102,8 @@ ARENA_DISC_CALLS = (
 
 
 def arenas_and_discs_hooks(code_rva, state_rva):
+    from coop_editor import EDITOR_BUTTON_ICONS, EDITOR_GAMEPAD_ICONS
+
     get_base = code_rva + GET_IMAGE_BASE
     peer = code_rva + PEER
     join_scope = state_rva + JOINING_COOP_WORLD
@@ -611,16 +613,30 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         ret
     """
 
-    # Both Flash translation and Lua TranslateText pass the owning player
-    # as argument five. Use the stock gamepad string table for the guest.
+    # Ribbon labels follow the device that opened the editor. Other labels
+    # still select the gamepad table when translation passes the guest slot.
     player_icons = f"""
         push ebx
         call {get_base}
+        mov eax, dword ptr [esp + 0xc]
+        mov eax, dword ptr [eax]
+        call {code_rva + EDITOR_BUTTON_ICONS}
+        test eax, eax
+        jz check_guest
+        test edx, edx
+        jz select_icons
+        mov eax, edx
+        pop ebx
+        ret
+    check_guest:
         call {peer}
         cmp eax, 4
         jae stock_icons
         cmp eax, dword ptr [esp + 0x18]
         jne stock_icons
+        mov eax, {EDITOR_GAMEPAD_ICONS}
+    select_icons:
+        dec eax
         mov edx, ebx
         pop ebx
         push ecx
@@ -628,7 +644,7 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         mov bl, byte ptr [edx + {rva(LOCALIZATION_DEBUG_FLAG)}]
         mov byte ptr [edx + {rva(LOCALIZATION_DEBUG_FLAG)}], 0
         push esi
-        mov dword ptr [esp + 8], 1
+        mov dword ptr [esp + 8], eax
         jmp {rva(TRANSLATE_WITH_SELECTED_ICONS)}
     stock_icons:
         pop ebx

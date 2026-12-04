@@ -18,6 +18,8 @@ PENDING_SLOT = 0x1695914
 ORIGINAL_POLL = 0xAA02E0
 ORIGINAL_PENDING = 0xABE400
 REQUEST_JOIN = 0xABE5D0
+REQUEST_JOIN_SLOT = 0x1695908
+NATIVE_JOIN_GUARD = 0x4CA0
 GAME_PLAYERS = 0x1A877C4
 INPUT_DRIVER = 0x19A4094
 ZONE_MANAGER = 0x1A877CC
@@ -259,7 +261,7 @@ def figure_hooks(state_rva, selected_figure=None):
     return ((PREPARE_FIGURE, prepare), (TRACK_FIGURE, track))
 
 
-def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=False, isolate_devices=False, strict_slots=False, single_pad=False, arenas_and_discs=False):
+def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=False, isolate_devices=False, strict_slots=False, single_pad=False, arenas_and_discs=False, language_settings=False, player_name_state=None):
     """Each absolute game address is rebased using the actual image base."""
     assembler = Ks(KS_ARCH_X86, KS_MODE_32)
     check_world = code_rva + CHECK_WORLD
@@ -269,7 +271,9 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     track_camera = ""
     prepare_guest = ""
     resume_guest = ""
-    remember_guest = ""
+    sample_pending = ""
+    check_pending_editor = ""
+    native_join_guard = ()
     if arenas_and_discs:
         from coop_camera import CAMERA_TICK
         from coop_dungeon_invites import TICK_PRIMARY_INVITE_NOTICE
@@ -329,7 +333,9 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     """
     if single_pad:
         from coop_single_pad import CHOOSE_PAD, HANDOFF_PAD
+        remember_pad = ""
         choose_device = f"""
+            xor eax, eax
             call {code_rva + CHOOSE_PAD}
             test eax, eax
             js poll_done
@@ -343,8 +349,62 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             jz poll_done
         """
     if arenas_and_discs:
-        from coop_guest_join import BEGIN_GUEST_JOIN, REMEMBER_GUEST_JOIN, RESUME_GUEST_JOIN
+        from coop_editor import EDITOR_BLOCKS_JOIN
+        from coop_guest_join import (
+            BEGIN_GUEST_JOIN, CLEAR_GUEST_REJOIN, JOIN_REQUEST_PENDING, QUEUED_GUEST_PAD, QUEUED_GUEST_PLAYERS,
+            QUEUED_GUEST_ZONE, RESUME_GUEST_JOIN,
+        )
+        from coop_player_slot import LOOKUP_JOIN_PAD, PAD_ID
+        from coop_single_pad import CHOOSE_PAD
+
+        queued_pad = state_rva + QUEUED_GUEST_PAD
+        queued_players = state_rva + QUEUED_GUEST_PLAYERS
+        queued_zone = state_rva + QUEUED_GUEST_ZONE
         resume_guest = f"""
+            call {check_world}
+            test eax, eax
+            jz clear_queued_guest
+            mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
+            mov edx, dword ptr [ecx + 0x168]
+            cmp eax, dword ptr [ebx + {queued_players}]
+            jne reset_queued_world
+            cmp edx, dword ptr [ebx + {queued_zone}]
+            je check_editor
+        reset_queued_world:
+            mov dword ptr [ebx + {queued_pad}], 0
+            mov dword ptr [ebx + {queued_players}], eax
+            mov dword ptr [ebx + {queued_zone}], edx
+        check_editor:
+            call {code_rva + EDITOR_BLOCKS_JOIN}
+            test eax, eax
+            jz editor_closed
+            jmp poll_done
+
+        clear_queued_guest:
+            mov dword ptr [ebx + {queued_pad}], 0
+            call {rva(IS_FRONTEND_WORLD)}
+            test al, al
+            jz clear_start_hold
+            call {code_rva + CLEAR_GUEST_REJOIN}
+        clear_start_hold:
+            # Clear any unfinished Start hold through the ordinary picker.
+            xor eax, eax
+            call {code_rva + CHOOSE_PAD}
+            jmp poll_done
+
+        editor_closed:
+            mov eax, dword ptr [ebx + {queued_pad}]
+            test eax, eax
+            jz resume_guest
+            mov dword ptr [ebx + {queued_pad}], 0
+            mov dword ptr [ebx + {state_rva + PAD_ID}], eax
+            call {code_rva + LOOKUP_JOIN_PAD}
+            test eax, eax
+            jz resume_guest
+            mov ebp, edx
+            jmp controller_chosen
+
+        resume_guest:
             call {code_rva + RESUME_GUEST_JOIN}
             test eax, eax
             js choose_new_controller
@@ -352,7 +412,21 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             jmp controller_chosen
         choose_new_controller:
         """
-        remember_guest = f"call {code_rva + REMEMBER_GUEST_JOIN}"
+        sample_pending = f"""
+            cmp dword ptr [edi + 0x38c], 0
+            setne byte ptr [ebx + {state_rva + JOIN_REQUEST_PENDING}]
+        """
+        check_pending_editor = f"""
+            {sample_pending}
+            je check_pending_owner
+            call {code_rva + EDITOR_BLOCKS_JOIN}
+            test eax, eax
+            jnz pending_done
+        check_pending_owner:
+        """
+        # All local drop-ins use the physical Start poll and its free-device
+        # check. The native button callback must not bypass that reservation.
+        native_join_guard = ((NATIVE_JOIN_GUARD, "ret 4"),)
         prepare_guest = f"""
             push eax
             call {code_rva + BEGIN_GUEST_JOIN}
@@ -371,6 +445,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         call {get_image_base}
         {watch_figure}
         {track_camera}
+        {sample_pending}
 
         cmp dword ptr [edi + 0x38c], 0
         jne poll_done
@@ -393,6 +468,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
 
         lea edx, [ebx + {rva(REQUEST_JOIN)}]
         call {call_with_dropin}
+        {sample_pending}
         mov eax, dword ptr [edi + 0x38c]
         test eax, eax
         jz poll_done
@@ -400,7 +476,6 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         jne poll_done
         mov dword ptr [ebx + {state_rva}], edi
         mov dword ptr [ebx + {state_rva + 4}], eax
-        {remember_guest}
 
     poll_done:
         pop eax
@@ -411,8 +486,8 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         ret
     """
 
-    # A pending request is processed in a separate engine callback. The normal
-    # handler always runs, and only our own pending request gets the override.
+    # Process pending requests after the editor releases the screen. Only a
+    # request created by this mod gets the temporary drop-in override.
     pending_hook = f"""
         push ebx
         push esi
@@ -420,6 +495,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         push ebp
         mov edi, ecx
         call {get_image_base}
+        {check_pending_editor}
         cmp dword ptr [ebx + {state_rva}], edi
         jne pending_normal
         mov eax, dword ptr [edi + 0x38c]
@@ -450,6 +526,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         call {rva(ORIGINAL_PENDING)}
 
     pending_done:
+        {sample_pending}
         pop ebp
         pop edi
         pop esi
@@ -579,7 +656,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         (CHECK_WORLD, eligible_world),
         (CALL_WITH_DROPIN, temporary_flag),
         (GET_IMAGE_BASE, base_helper),
-    )
+    ) + native_join_guard
     if with_figure:
         functions += figure_hooks(state_rva, selected_figure)
     if with_collection:
@@ -602,7 +679,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         functions += avatar_input_hooks(code_rva, state_rva, guard_guest_spawn=arenas_and_discs)
     if single_pad:
         from coop_single_pad import single_pad_hooks
-        functions += single_pad_hooks(code_rva, state_rva)
+        functions += single_pad_hooks(code_rva, state_rva, guest_join=arenas_and_discs)
     if arenas_and_discs:
         from coop_arenas_discs import arenas_and_discs_hooks
         from coop_camera import camera_hooks
@@ -629,6 +706,12 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         functions += (dungeon_invite_notice_hook(code_rva),)
         functions += shared_editor_hooks(code_rva, state_rva, editor_state_rva)
         functions += primary_invite_notice_hooks(code_rva, invite_state_rva)
+    if language_settings:
+        from coop_language import language_hooks
+        functions += language_hooks(code_rva, get_image_base)
+    if player_name_state is not None:
+        from coop_player_name import player_name_hooks
+        functions += player_name_hooks(code_rva, get_image_base, player_name_state, with_collection=with_collection)
     for offset, source in sorted(functions, key=lambda hook: hook[0]):
         if len(payload) > offset:
             raise ValueError(f"The assembled payload ends at {len(payload):#x}, overlapping the hook at {offset:#x}")
@@ -645,7 +728,7 @@ def write_section(image, offset, name, virtual_size, section_rva, raw_size, raw_
     )
 
 
-def patch_image(original, *, with_figure=False, with_collection=False, isolate_devices=False, strict_slots=False, single_pad=False, arenas_and_discs=False):
+def patch_image(original, *, with_figure=False, with_collection=False, isolate_devices=False, strict_slots=False, single_pad=False, arenas_and_discs=False, language_settings=False, player_name_settings=False):
     if hashlib.sha256(original).hexdigest() != EXPECTED_SHA256:
         raise ValueError("The executable does not match the verified 2.0 build")
 
@@ -667,9 +750,10 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
     if arenas_and_discs:
         single_pad = True
     if single_pad:
-        from coop_single_pad import KEYBOARD_DEVICE_BRANCH, SINGLE_PAD_CALLS, SINGLE_PAD_POINTERS
+        from coop_single_pad import KEYBOARD_DEVICE_BRANCH, SINGLE_PAD_CALLS, SINGLE_PAD_INLINE_CALLS, SINGLE_PAD_POINTERS
         slots.extend(SINGLE_PAD_POINTERS)
         calls += SINGLE_PAD_CALLS
+        inline_calls += SINGLE_PAD_INLINE_CALLS
         byte_patches = (KEYBOARD_DEVICE_BRANCH,)
         strict_slots = True
     if strict_slots:
@@ -703,8 +787,15 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         from coop_menu_input import MENU_INPUT_CALLS, MENU_INPUT_POINTERS
         slots.extend(DISC_POINTERS + GUEST_JOIN_POINTERS + MENU_INPUT_POINTERS + DUNGEON_INVITE_POINTERS)
         slots.extend(EDITOR_POINTERS)
+        slots.append((REQUEST_JOIN_SLOT, REQUEST_JOIN, NATIVE_JOIN_GUARD))
         calls += ARENA_DISC_CALLS + CAMERA_CALLS + MENU_INPUT_CALLS + GUEST_JOIN_CALLS + DUNGEON_INVITE_CALLS + EDITOR_CALLS
-        inline_calls = EDITOR_INLINE_CALLS
+        inline_calls += EDITOR_INLINE_CALLS
+    if language_settings:
+        from coop_language import LANGUAGE_CALLS
+        calls += LANGUAGE_CALLS
+    if player_name_settings:
+        from coop_player_name import PLAYER_NAME_CALLS
+        calls += PLAYER_NAME_CALLS
     relocations = {
         entry.rva for block in pe.DIRECTORY_ENTRY_BASERELOC
         for entry in block.entries if entry.type == 3
@@ -716,6 +807,8 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         if pe.get_data(rva(site), 5) != b"\xe8" + struct.pack("<i", old_target - site - 5):
             raise ValueError(f"Unexpected call at {site:#x}")
     for site, expected, _ in inline_calls:
+        if any(address in relocations for address in range(rva(site) - 3, rva(site) + len(expected))):
+            raise ValueError(f"An absolute relocation overlaps the inline hook at {site:#x}")
         if pe.get_data(rva(site), len(expected)) != expected:
             raise ValueError(f"Unexpected instructions at {site:#x}")
     for site, expected, _ in byte_patches:
@@ -723,17 +816,10 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
             raise ValueError(f"Unexpected instructions at {site:#x}")
 
     code_rva = aligned(header.SizeOfImage, header.SectionAlignment)
-    code_pages = 8 if arenas_and_discs else 3 if single_pad else 2 if with_collection else 1
+    code_pages = 8 if arenas_and_discs or language_settings else 3 if single_pad else 2 if with_collection else 1
+    if player_name_settings:
+        code_pages = 10
     state_rva = code_rva + code_pages * header.SectionAlignment
-    payload = build_payload(
-        code_rva, state_rva, with_figure=with_figure, with_collection=with_collection,
-        isolate_devices=isolate_devices, strict_slots=strict_slots, single_pad=single_pad,
-        arenas_and_discs=arenas_and_discs,
-    )
-    if code_rva + len(payload) > state_rva:
-        raise ValueError("The assembled payload overlaps its data section")
-
-    code_raw_size = aligned(len(payload), header.FileAlignment)
     state_size = 28 if with_figure else 8
     if with_collection:
         from coop_collection_native import BLOCK_KEYBOARD
@@ -746,6 +832,21 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         from coop_editor import EDITOR_STATE_SIZE
         from coop_guest_join import GUEST_JOIN_STATE_SIZE
         state_size = GUEST_JOIN_STATE_SIZE + DUNGEON_INVITE_STATE_SIZE + EDITOR_STATE_SIZE
+    player_name_state = None
+    if player_name_settings:
+        from coop_player_name import PLAYER_NAME_STATE_SIZE
+        player_name_state = state_rva + state_size
+        state_size += PLAYER_NAME_STATE_SIZE
+
+    payload = build_payload(
+        code_rva, state_rva, with_figure=with_figure, with_collection=with_collection,
+        isolate_devices=isolate_devices, strict_slots=strict_slots, single_pad=single_pad,
+        arenas_and_discs=arenas_and_discs, language_settings=language_settings, player_name_state=player_name_state,
+    )
+    if code_rva + len(payload) > state_rva:
+        raise ValueError("The assembled payload overlaps its data section")
+
+    code_raw_size = aligned(len(payload), header.FileAlignment)
     state_raw_size = aligned(state_size, header.FileAlignment)
     code_raw = len(original)
     state_raw = code_raw + code_raw_size
@@ -792,10 +893,14 @@ def main():
     parser.add_argument("--strict-slots", action="store_true", help="bind the joining controller and support player 2 costumes")
     parser.add_argument("--arenas-and-discs", action="store_true", help="enable extended co-op and guest character and disc selections")
     parser.add_argument("--single-pad", action="store_true", help="use 1.0 Start-hold behavior with one or more controllers")
+    parser.add_argument("--language-settings", action="store_true", help="restore the language chosen in the main menu at startup")
+    parser.add_argument("--player-name-settings", action="store_true", help="store separate display names for the two local players")
     args = parser.parse_args()
     patched = patch_image(
         args.backup.read_bytes(), with_figure=args.figure, with_collection=args.collection,
         isolate_devices=args.isolate_devices, strict_slots=args.strict_slots, single_pad=args.single_pad, arenas_and_discs=args.arenas_and_discs,
+        language_settings=args.language_settings,
+        player_name_settings=args.player_name_settings,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("xb") as output:

@@ -1,8 +1,8 @@
 """Keep the joining XInput pad exclusive and equip player 2's costume disc."""
 
 from build_toybox_test import (
-    EVENT_BUS, GAME_PLAYERS, GATEWAY, GATEWAY_ADD_TAG, GATEWAY_FIND_TAG, GATEWAY_REMOVE_TAG,
-    GET_IMAGE_BASE, PRIMARY_PLAYER, XINPUT_DEVICE_VTABLE, rva,
+    EVENT_BUS, GATEWAY, GATEWAY_ADD_TAG, GATEWAY_FIND_TAG, GATEWAY_REMOVE_TAG,
+    GET_IMAGE_BASE, PENDING_REQUEST_SERVICE, XINPUT_DEVICE_VTABLE, rva,
 )
 from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, PEER_TAG
 
@@ -15,6 +15,7 @@ STATE_SIZE = EMPTY_DEVICE + 0x248
 
 FIND_JOIN_PAD = 0x1400
 REPAIR_SLOT = 0x1490
+LOOKUP_JOIN_PAD = 0x1500
 GET_SLOT = 0x1600
 GET_COSTUME = 0x1750
 SET_COSTUME = 0x1850
@@ -66,8 +67,16 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
     gateway = rva(GATEWAY)
     event_bus = rva(EVENT_BUS)
     primary_input = ""
+    shared_profile_port = ""
     if single_pad:
-        from coop_single_pad import FIND_KEYBOARD, FIND_PRIMARY_INPUT, HANDOFF_DRIVER, HANDOFF_PRIMARY
+        from coop_single_pad import FIND_KEYBOARD, FIND_PRIMARY_INPUT, HANDOFF_DRIVER, HANDOFF_PRIMARY, HANDOFF_SHARED_PAD
+        shared_profile_port = f"""
+            cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], esi
+            jne no_pad
+            cmp dword ptr [ebx + {state_rva + HANDOFF_SHARED_PAD}], 1
+            jne no_pad
+            jmp check_pad_owner
+        """
         primary_input = f"""
             cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], esi
             jne check_regular_slots
@@ -90,7 +99,7 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
     # ESI is the system input driver. EAX returns the XInput object and
     # EDX its current roster index. Neither a keyboard nor another pad can
     # satisfy this lookup.
-    find_joining_pad = f"""
+    lookup_guest_pad = f"""
         mov ecx, dword ptr [ebx + {pad_id}]
         dec ecx
         cmp ecx, 4
@@ -120,6 +129,42 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
         ret
     """
 
+    find_joining_pad = f"""
+        call {code_rva + LOOKUP_JOIN_PAD}
+        test eax, eax
+        jz no_pad
+        mov ecx, dword ptr [ebx + {rva(PENDING_REQUEST_SERVICE)}]
+        test ecx, ecx
+        jz check_pad_owner
+        cmp dword ptr [ecx + 0x28], edx
+        jne check_pad_owner
+        {shared_profile_port}
+    no_pad:
+        xor eax, eax
+        mov edx, -1
+        ret
+    check_pad_owner:
+        push eax
+        push edx
+        push edx
+        mov ecx, esi
+        call {rva(SLOT_FOR_DEVICE)}
+        test eax, eax
+        js reserved_pad
+        push eax
+        call {peer}
+        pop ecx
+        cmp eax, ecx
+        jne busy_pad
+    reserved_pad:
+        pop edx
+        pop eax
+        ret
+    busy_pad:
+        add esp, 8
+        jmp no_pad
+    """
+
     repair_binding = f"""
         push esi
         push edi
@@ -139,8 +184,7 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
         push ebp
         call {rva(SLOT_FOR_DEVICE)}
         test eax, eax
-        jns shared_slot
-    bind_peer:
+        jns repair_done
         mov ecx, esi
         push edi
         call {rva(UNBIND_SLOT)}
@@ -148,61 +192,6 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
         push ebp
         push edi
         call {rva(BIND_SLOT)}
-        jmp repair_done
-
-    shared_slot:
-        push eax
-        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
-        call {rva(PRIMARY_PLAYER)}
-        pop edx
-        cmp eax, edx
-        jne repair_done
-
-        push eax
-        xor ecx, ecx
-    find_primary_pad:
-        cmp ecx, ebp
-        je skip_primary_pad
-        mov edx, dword ptr [esi + ecx*4 + 0x41c]
-        test edx, edx
-        jz skip_primary_pad
-        lea eax, [ebx + {rva(XINPUT_DEVICE_VTABLE)}]
-        cmp dword ptr [edx], eax
-        jne skip_primary_pad
-        cmp byte ptr [edx + 0x284], 0
-        je skip_primary_pad
-        push ecx
-        push ecx
-        mov ecx, esi
-        call {rva(SLOT_FOR_DEVICE)}
-        pop ecx
-        cmp eax, edi
-        je primary_pad_found
-        test eax, eax
-        js primary_pad_found
-    skip_primary_pad:
-        inc ecx
-        cmp ecx, 11
-        jb find_primary_pad
-        mov ecx, -1
-    primary_pad_found:
-        push ecx
-        mov ecx, esi
-        push edi
-        call {rva(UNBIND_SLOT)}
-        mov eax, dword ptr [esp + 4]
-        mov ecx, esi
-        push eax
-        call {rva(UNBIND_SLOT)}
-        pop edx
-        pop eax
-        test edx, edx
-        js bind_peer
-        push edx
-        push eax
-        mov ecx, esi
-        call {rva(BIND_SLOT)}
-        jmp bind_peer
     repair_done:
         pop ebp
         pop edi
@@ -255,22 +244,6 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
         cmp ebp, 4
         jae slot_done
 
-        xor edx, edx
-    another_pad:
-        mov eax, dword ptr [esi + edx*4 + 0x41c]
-        test eax, eax
-        jz another_index
-        cmp eax, edi
-        je another_index
-        lea ecx, [ebx + {rva(XINPUT_DEVICE_VTABLE)}]
-        cmp dword ptr [eax], ecx
-        jne another_index
-        cmp byte ptr [eax + 0x284], 0
-        jne slot_done
-    another_index:
-        inc edx
-        cmp edx, 11
-        jb another_pad
         mov eax, dword ptr [esi + 0x410]
         test eax, eax
         jnz slot_done
@@ -500,7 +473,7 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
     """
 
     return (
-        (FIND_JOIN_PAD, find_joining_pad), (REPAIR_SLOT, repair_binding),
+        (FIND_JOIN_PAD, find_joining_pad), (REPAIR_SLOT, repair_binding), (LOOKUP_JOIN_PAD, lookup_guest_pad),
         (GET_SLOT, device_for_slot), (GET_COSTUME, get_round_coin),
         (SET_COSTUME, set_round_coin), (TRACK_COSTUME, track_costume),
         (REMOVE_COSTUME, remove_costume), (ADD_COSTUME, add_costume),

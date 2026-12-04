@@ -10,11 +10,17 @@ A patch for **Disney Infinity 2.0 Gold Edition on Windows** that lets two player
 2. Hold **Start / Menu** on Player 2's controller for about one second.
 3. If the game prompts you to place a figure, choose the guest's character in the Virtual Base.
 
-Player 1 can use a keyboard and mouse or a separate controller. Player 2 needs an XInput controller. The patch also updates cameras, input in menus and the Toy Box editor, and figure and Power Disc selection for the guest.
+Player 1 can use a keyboard and mouse or a separate controller. When several controllers are connected, player 2 joins using a free XInput controller. The patch also updates cameras, input in menus and the Toy Box editor, and figure and Power Disc selection for the guest.
+
+With one controller, press a key as player 1 first, then hold **Start / Menu** on the controller to join as player 2. Player 1 keeps using the keyboard and mouse.
+
+Choose the game language in **Settings** on the main menu. After you confirm, the game closes and uses the selected language the next time it starts.
+
+In the same menu, set **Player Name 1** and **Player Name 2** independently. Names appear in player lists, take effect immediately, and are saved for future launches.
 
 ## Installation and recovery
 
-If you have the prebuilt `Split Screen for DI 2.0 v56` folder, close the game, run `Install.cmd`, and select the folder containing `DisneyInfinity2.exe`. The installer saves and verifies copies of all three files in `Split-Screen Backups` inside the game folder before replacing them. If a replacement fails, it attempts to restore any files it already replaced.
+If you have the prebuilt `Split Screen for DI 2.0 v63` folder, close the game, run `Install.cmd`, and select the folder containing `DisneyInfinity2.exe`. The installer saves and verifies copies of all three files in `Split-Screen Backups` inside the game folder before replacing them. If a replacement fails, it attempts to restore any files it already replaced.
 
 For a manual installation, first copy the following files from the game folder to a backup folder, preserving their directory structure. Then copy the corresponding files from your build into the game folder at the same relative paths.
 
@@ -43,11 +49,11 @@ Set `$stock` to the folder containing your clean game files and `$out` to a new 
 $stock = 'C:\Games\Disney Infinity 2.0 Gold Edition'
 $out = 'build\split-screen'
 
-py .\build_toybox_test.py "$stock\DisneyInfinity2.exe" "$out\DisneyInfinity2.exe" --arenas-and-discs
+py .\build_toybox_test.py "$stock\DisneyInfinity2.exe" "$out\DisneyInfinity2.exe" --arenas-and-discs --language-settings --player-name-settings
 
 py .\build_collection_assets.py `
   "$stock\assets\presentation\presentation.zip" "$out\intermediate\presentation.zip" `
-  --guest-discs `
+  --guest-discs --language-settings --player-name-settings `
   --reader-controls "$stock\assets\controls\controls.zip" "$out\intermediate\controls.zip"
 
 py .\build_collection_assets.py `

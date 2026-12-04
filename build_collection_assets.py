@@ -28,6 +28,30 @@ def replace_once(text, before, after):
     return text.replace(before, after, 1)
 
 
+def enable_language_settings(text):
+    return replace_once(text,
+        'if platform == "TARGET_WIN32" and build == "TOYBOX_TOGO" and not UI_IsSteamGame() and not UI_IsPlalaGame() then\n'
+        '    self:AddListButton("Scn_SelectLanguage")',
+        'if platform == "TARGET_WIN32" and build == "TOYBOX_TOGO" and not UI_IsPlalaGame() then\n'
+        '    self:AddListButton("Scn_SelectLanguage")',
+    )
+
+
+def enable_player_name_settings(text):
+    text = replace_once(text,
+        'if self.SelectedItem.id == "Scn_Online_Options" then',
+        'if self.SelectedItem.playerNameSlot then\n'
+        '      self:EditPlayerName(self.SelectedItem.playerNameSlot)\n'
+        '    elseif self.SelectedItem.id == "Scn_Online_Options" then',
+    )
+    text = replace_once(text,
+        '\nend\n\nfunction SettingsMenu:GetAttachCallbacksToStage()',
+        '\n  self:AddPlayerNameOptions()\nend\n\nfunction SettingsMenu:GetAttachCallbacksToStage()',
+    )
+    name_menu = Path(__file__).with_name("settingsplayername.lua").read_text(encoding="utf-8")
+    return text.rstrip() + "\n\n" + name_menu
+
+
 def center_avatar_overlays(text):
     return replace_once(text, "\nreturn ContainerData", """
 -- Both opener viewports use the single-player center and the same offsets
@@ -88,7 +112,7 @@ def hide_guest_feats(text):
       screenName = "InGameSettingsMenu",
       playerNum = self.InstanceData.playerNum
     })''')
-    return replace_once(text, 'function PauseMenu:BuildList()\n', '''function PauseMenu:AddListButton(id, ...)
+    text = replace_once(text, 'function PauseMenu:BuildList()\n', '''function PauseMenu:AddListButton(id, ...)
   if id == "Scn_ChallengeLog"
       and tonumber(Players_NumLocalPlayers()) == 2
       and not Players_IsPlayerFirstLocalPlayer(self.InstanceData.playerNum) then
@@ -99,6 +123,31 @@ end
 
 function PauseMenu:BuildList()
 ''')
+    text = replace_once(text, 'function PauseMenu:IsHost()\n', '''function PauseMenu:IsPrimaryLocalPause()
+  if platform == "TARGET_WIN32"
+      and tonumber(Players_NumPlayers()) == tonumber(Players_NumLocalPlayers()) then
+    return Players_IsPlayerFirstLocalPlayer(self.InstanceData.playerNum)
+  end
+end
+
+function PauseMenu:GetQuitOption(viewportID)
+  local isPrimary = self:IsPrimaryLocalPause()
+  if isPrimary == nil then
+    isPrimary = viewportID == 0
+  end
+  return isPrimary and "SharedText_Quit" or "Pause_Drop_Out"
+end
+
+function PauseMenu:IsHost()
+  local isPrimary = self:IsPrimaryLocalPause()
+  if isPrimary ~= nil then
+    return isPrimary
+  end
+''')
+    stock_quit = 'local quitOption = viewportID == 0 and "SharedText_Quit" or "Pause_Drop_Out"'
+    if text.count(stock_quit) != 5:
+        raise ValueError("Unexpected pause-menu quit options")
+    return text.replace(stock_quit, "local quitOption = self:GetQuitOption(viewportID)")
 
 
 def choose_guest_character(text):
@@ -445,6 +494,72 @@ function VirtualReader:TabChangedHelper(difference)""")
     self.collectionBumperTimer = nil
   end
 """)
+
+
+def use_collection_shortcuts(text):
+    start = text.index("function VirtualReader:GetNextCoinIndex(currentIx)\n")
+    end = text.index("function VirtualReader:ApplyHexSelection()\n", start)
+    text = text[:start] + """function VirtualReader:GetInstalledDisc(slot)
+  if self:IsHexMode() and slot >= 1 and slot <= MAX_HEX_COINS then
+    if self:GetPartnerHexCoin(slot) == 0 then
+      return self.selectedHex[slot]
+    end
+  elseif self:IsRoundMode() and slot >= 1 and slot <= MAX_ROUND_COINS then
+    return self.selectedRound[slot]
+  end
+end
+
+function VirtualReader:GetNextCoinIndex(currentIx)
+  local count = self:IsHexMode() and MAX_HEX_COINS or MAX_ROUND_COINS
+  for i = currentIx + 1, count do
+    local disc = self:GetInstalledDisc(i)
+    if disc and disc ~= "" then
+      return i
+    end
+  end
+  return currentIx
+end
+
+function VirtualReader:GetPreviousCoinIndex(currentIx)
+  for i = currentIx - 1, 1, -1 do
+    local disc = self:GetInstalledDisc(i)
+    if disc and disc ~= "" then
+      return i
+    end
+  end
+  return 0
+end
+
+function VirtualReader:RemoveFocusedDisc(slot)
+  if self.switching or self.isPurchaseSparkRibbonOpen then
+    return false
+  end
+  local disc = self:GetInstalledDisc(tonumber(slot) or 0)
+  if not disc or disc == "" then
+    return false
+  end
+  self:RemoveCoin(disc)
+  return true
+end
+
+""" + text[end:]
+    text = replace_once(text, '''    if self.selectedRound[i] ~= nil then
+      self.curSelectedRoundCoin = self.selectedRound[1]
+    end''', '''    local remaining = self:GetNextCoinIndex(0)
+    if remaining ~= 0 then
+      self.curSelectedRoundCoin = self.selectedRound[remaining]
+    end''')
+    text = replace_once(text, '''function VirtualReader:ShowFilter()
+  local filterHandle''', '''function VirtualReader:ShowFilter()
+  if platform == "TARGET_WIN32" and (UI_IsPlalaGame() or self:GetCurrentFilter() == ""
+      or self.isPurchaseSparkRibbonOpen) then
+    return
+  end
+  local filterHandle''')
+    return replace_once(text, '''      screenName = "VirtualReaderFilterChooser"
+''', '''      screenName = "VirtualReaderFilterChooser",
+      playerNum = self.InstanceData.playerNum
+''')
 
 
 def filter_coop_prompts(text, screen):
@@ -1056,30 +1171,94 @@ def show_rejected_guest_portrait(text):
 
 def layout_shared_editor(text):
     position = '  self:CallFlashFunction("_root.SetPosition", handle, position[1], position[2])'
-    centered_position = '''  -- The stock ribbon is anchored from the left in its movie.
+    legacy_position = '''  -- The stock ribbon is anchored from the left in its movie.
   self:CallFlashFunction("_root.SetPosition", handle, position[1] + 0.23, position[2])'''
-    start = text.find("function CointainerBase:ApplySharedEditorLayout(handle)")
-    if start >= 0:
-        end = text.index("\nend", start)
-        layout = text[start:end]
-        if centered_position in layout:
-            return text
-        return text[:start] + replace_once(layout, position, centered_position) + text[end:]
-    return replace_once(text, "\nfunction CointainerBase:GetChildPositionFromHandle", f"""
+    if legacy_position in text:
+        text = replace_once(text, legacy_position, position)
+    if "function CointainerBase:ApplySharedEditorLayout(handle)" not in text:
+        text = replace_once(text, "\nfunction CointainerBase:GetChildPositionFromHandle", f"""
 function CointainerBase:ApplySharedEditorLayout(handle)
   local position = self:getPositionData(self:getScreenData("RibbonToyBox"), "single", 0)
   self:CallFlashFunction("_root.ClearArgData")
   self:CallFlashFunction("_root.AddArgDataKeyValue", "numberOfPlayers", 1)
   self:CallFlashFunction("_root.AddArgDataKeyValue", "orientation", self.orientation)
   self:CallFlashFunction("_root.AddArgDataKeyValue", "viewport", 0)
-{centered_position}
+{position}
   self:CallFlashFunction("_root.HandleViewportChange", handle)
 end
 
 function CointainerBase:GetChildPositionFromHandle""")
+    # Apply the ribbon's layout from its own movie callback or timer. The
+    # container's viewport change still uses its argument buffer for other screens.
+    refresh = "\nfunction CointainerBase:RefreshSharedEditorLayout()"
+    if refresh in text:
+        start = text.index(refresh)
+        end = text.index("\nend\n", start) + len("\nend\n")
+        text = text[:start] + text[end:]
+        text = replace_once(text, 'local Allen = require("Allen")\nlocal ava = require("AvaHelpers")',
+                            'local Allen = require("Allen")')
+        text = text.replace("  self:RefreshSharedEditorLayout()\n", "")
+    return text
+
+
+def keep_shared_editor_movie_callback(text):
+    wrapper = '''local loadRibbonMovie = build == "TOYBOX_TOGO" and RibbonToyBox.MovieLoaded
+    or RibbonToyBox.superClass().MovieLoaded
+
+function RibbonToyBox:MovieLoaded(...)
+  loadRibbonMovie(self, ...)
+  self.sharedEditorMovieLoaded = true
+  self:UpdateSharedEditorPresentation()
+end
+
+'''
+    reload_wrapper = wrapper.replace(
+        "  self.sharedEditorMovieLoaded = true\n",
+        "  self.sharedEditorMovieLoaded = true\n  self.sharedEditorLayoutApplied = nil\n",
+    )
+    if reload_wrapper in text:
+        return replace_once(text, reload_wrapper, wrapper)
+    if wrapper in text:
+        return text
+    old_wrapper = '''function RibbonToyBox:MovieLoaded(...)
+  RibbonToyBox.superClass().MovieLoaded(self, ...)
+  self.sharedEditorMovieLoaded = true
+  self:UpdateSharedEditorPresentation()
+end
+
+'''
+    if old_wrapper in text:
+        text = replace_once(text, old_wrapper, "")
+    on_exit = "function RibbonToyBox:onExit()"
+    return replace_once(text, on_exit, wrapper + on_exit)
+
+
+def stop_editor_on_back(text):
+    go_back = '''  Place_CancelEditorIdle(self.InstanceData.playerNum)
+  RibbonToyBox.superClass().GoBack(self)'''
+    close_on_back = '''  Place_CancelEditorIdle(self.InstanceData.playerNum)
+  if platform == "TARGET_WIN32" then
+    self.leavingEditor = true
+    self.shouldReturnToSpark = false
+    Place_SetShouldReturnToSpark(self.InstanceData.playerNum, false)
+  end
+  RibbonToyBox.superClass().GoBack(self)'''
+    if close_on_back in text:
+        return text
+    text = replace_once(text, go_back, close_on_back)
+    return replace_once(text, '''  RibbonToyBox.superClass().onExit(self)
+  if self.shouldReturnToSpark then''', '''  RibbonToyBox.superClass().onExit(self)
+  if self.leavingEditor then
+    self.leavingEditor = nil
+    if self.EditMode ~= self.EditMode_Normal then
+      Place_StopPlaceMode(self.InstanceData.playerNum, 0, false)
+    end
+  end
+  if self.shouldReturnToSpark then''')
 
 
 def use_shared_editor_ui(text):
+    text = stop_editor_on_back(keep_shared_editor_movie_callback(text))
     # Older patched archives only shut down the guest editor in Object mode.
     # Allow actual user exits to shut down Spark mode too, while the ribbon's
     # internal transition into object editing continues using the same editor.
@@ -1139,8 +1318,14 @@ function RibbonToyBox:SelectedLockedItem''')
         before = '''      self:CallScreenFunction(container, "ApplySharedEditorLayout", self.InstanceData.handle)
       self:SetupDisplayData()
     end'''
-        after = before.replace("      self:SetupDisplayData()", "      self:SetupDisplayData()\n      self:ForceFocus()")
-        return text if after in text else replace_once(text, before, after)
+        focused = before.replace("      self:SetupDisplayData()", "      self:SetupDisplayData()\n      self:ForceFocus()")
+        ready = focused.replace("      self:ForceFocus()", '''      if self:IsGuestLocalEditor() then
+        self:SetNeedsInput(true)
+      end
+      self:ForceFocus()''')
+        if ready in text:
+            return text
+        return replace_once(text, focused if focused in text else before, ready)
     update = '''function RibbonToyBox:PlaceUpdate()
   RibbonToyBox.superClass().PlaceUpdate(self)
 end'''
@@ -1159,14 +1344,6 @@ end'''
     self:UpdateSharedEditorPresentation()
     self.sharedEditorTimer = self:ScheduleTimer("OS_REPEAT", 0.1, "UpdateSharedEditorPresentation")
   end''')
-    text = replace_once(text, 'if build == "TOYBOX_TOGO" then\n  function RibbonToyBox:MovieLoaded(s)', '''function RibbonToyBox:MovieLoaded(...)
-  RibbonToyBox.superClass().MovieLoaded(self, ...)
-  self.sharedEditorMovieLoaded = true
-  self:UpdateSharedEditorPresentation()
-end
-
-if build == "TOYBOX_TOGO" then
-  function RibbonToyBox:MovieLoaded(s)''')
     text = replace_once(text, '  print("RibbonToyBox: onExit\\n")\n', '''  print("RibbonToyBox: onExit\\n")
   if self.sharedEditorTimer ~= nil then
     self:RemoveTimer(self.sharedEditorTimer)
@@ -1228,6 +1405,9 @@ function RibbonToyBox:UpdateSharedEditorPresentation()
       self.sharedEditorLayoutApplied = true
       self:CallScreenFunction(container, "ApplySharedEditorLayout", self.InstanceData.handle)
       self:SetupDisplayData()
+      if self:IsGuestLocalEditor() then
+        self:SetNeedsInput(true)
+      end
       self:ForceFocus()
     end
   end
@@ -1257,7 +1437,10 @@ def patch_shared_editor_archive(path):
     return zip_replace_checked(stock, changes)
 
 
-def patch_archive(path, *, guest_costumes=False, guest_discs=False):
+def patch_archive(path, *, guest_costumes=False, guest_discs=False, language_settings=False,
+                  player_name_settings=False, collection_shortcuts=False):
+    if collection_shortcuts and not guest_discs:
+        raise ValueError("The collection shortcuts require the shared disc selection")
     stock = path.read_bytes()
     if hashlib.sha256(stock).hexdigest() != EXPECTED_SHA256:
         raise ValueError("The input is not the verified 2.0 presentation archive")
@@ -1307,7 +1490,19 @@ def patch_archive(path, *, guest_costumes=False, guest_discs=False):
                     changed = choose_guest_character(changed)
                     changed = show_partner_item_locks(changed)
                     changed = poll_collection_bumpers(changed)
+                    if collection_shortcuts:
+                        changed = use_collection_shortcuts(changed)
             changes[filename] = changed.replace("\n", "\r\n").encode("utf-8")
+        if language_settings or player_name_settings:
+            settings = archive.read("settingsmenu.lua").decode("utf-8").replace("\r\n", "\n")
+            if language_settings:
+                settings = enable_language_settings(settings)
+            if player_name_settings:
+                settings = enable_player_name_settings(settings)
+            changes["settingsmenu.lua"] = settings.replace("\n", "\r\n").encode("utf-8")
+        if language_settings:
+            language_menu = Path(__file__).with_name("settingslanguage.lua").read_text(encoding="utf-8")
+            changes["settingslanguage.lua"] = language_menu.replace("\n", "\r\n").encode("utf-8")
     sys.path.insert(0, str(REFERENCE))
     from game_files import zip_replace_checked
     return zip_replace_checked(stock, changes)
@@ -1339,7 +1534,7 @@ def patch_gateway_warning(path):
     return zip_replace_checked(stock, {filename: changed})
 
 
-def patch_reader_movie(path, *, native_bumpers=False):
+def patch_reader_movie(path, *, native_bumpers=False, collection_shortcuts=False):
     stock = path.read_bytes()
     with ZipFile(BytesIO(stock)) as archive:
         movie = archive.read("virtualreader.gfx")
@@ -1365,6 +1560,8 @@ def patch_reader_movie(path, *, native_bumpers=False):
     result = bytearray(movie)
     patch_costume_button(result)
     patch_round_disc_lock(result)
+    if collection_shortcuts:
+        patch_collection_shortcut_movie(result)
     if native_bumpers:
         result[0x444E6:0x444E8] = bytes.fromhex("fa 0b")  # KeyMap.KEY_Z
         result[0x444FA:0x444FC] = bytes.fromhex("f6 0b")  # KeyMap.KEY_V
@@ -1380,14 +1577,20 @@ def patch_reader_movie(path, *, native_bumpers=False):
     result[method:method + 5] = signature
 
     # Append the Lua callback names without changing existing string indices.
-    result[0xD3AC:0xD3AE] = bytes.fromhex("a8 1f")  # 4008 strings
     callbacks = (b"GetCostumeButtonLabel", b"GetHexSlotLockLabel")
+    if collection_shortcuts:
+        callbacks += (b"RemoveFocusedDisc",)
+    string_count = 4006 + len(callbacks)
+    result[0xD3AC:0xD3AE] = bytes((0x80 | (string_count & 0x7F), string_count >> 7))
     result[0x22FDB:0x22FDB] = b"".join(bytes([len(name)]) + name for name in callbacks)
     # Keyboard-only tab events let Lua own the physical bumper presses
     # without processing the same press twice.
     pc_keys = b"GN_LST_SELECT,GN_LST_CANCEL,CANCEL,RIGHT,LEFT,LEFT_NOREP,DEFAULT_Y,GN_LST_PAGE_UP,GN_LST_PAGE_DOWN"
     plala_keys = b"GN_LST_SELECT,GN_LST_CANCEL,CANCEL,UP,DOWN,RIGHT,LEFT,LEFT_NOREP,UP_NOREP,DEFAULT_X,DEFAULT_Y,GN_LST_PAGE_UP,GN_LST_PAGE_DOWN"
-    for keys, extra_keys in ((pc_keys, b",DEFAULT_X,KEY_X"), (plala_keys, b"")):
+    pc_extra = b",DEFAULT_X,KEY_X"
+    if collection_shortcuts:
+        pc_extra += b",UP,DOWN"
+    for keys, extra_keys in ((pc_keys, pc_extra), (plala_keys, b"")):
         subscribed = keys.replace(b"GN_LST_PAGE_UP,GN_LST_PAGE_DOWN", page_events) + extra_keys
         key_offset = result.index(keys)
         if result[key_offset - 1] != len(keys):
@@ -1399,6 +1602,71 @@ def patch_reader_movie(path, *, native_bumpers=False):
     sys.path.insert(0, str(REFERENCE))
     from game_files import zip_replace_checked
     return zip_replace_checked(stock, {"virtualreader.gfx": bytes(result)})
+
+
+def patch_collection_shortcut_movie(movie):
+    # Work in the verified stock ABC before the other edits shift its offsets.
+    # These are offsets within VirtualReader_win32.keyDownListener.
+    listener = 0x4420A
+    dispatch, done = 0x27D, 0x33D
+
+    def branch(opcode, origin, target):
+        return bytes([opcode]) + pack("<i", target - origin - 4)[:3]
+
+    def replace_in_listener(start, end, code):
+        if len(code) > end - start:
+            raise ValueError("The collection shortcut exceeds its movie slot")
+        movie[listener + start:listener + end] = code.ljust(end - start, b"\x02")
+
+    # Check Y after the movie's player and focus checks and before its key switch.
+    # The preceding costume block already jumps past this unused space.
+    y = 0xA6
+    compare_y = bytes.fromhex("d1 66 fa 0e 60 4b 66 c6 0a")  # event.keyCode, KeyMap.DEFAULT_Y
+    show_filter = bytes.fromhex("5d d0 03 2c cb 1d 4f d0 03 01 47")  # CallLua("ShowFilter"); return
+    replace_in_listener(0x3F, 0x43, branch(0x10, 0x3F, y))
+    replace_in_listener(y, 0xC2, compare_y + branch(0x1A, y + len(compare_y), dispatch) + show_filter)
+
+    # Up and Down already navigate and highlight the installed slots on Plala.
+    # Enable that navigation in the PC movie and retain the current ribbon ID.
+    for address in (listener + 0x47, listener + 0xEE, 0x422E3 + 0x28, 0x422E3 + 0x41,
+                    0x422E3 + 0x98, 0x43673 + 0x191, 0x43673 + 0x206, 0x43673 + 0x286,
+                    0x38DF1 + 0x187, 0x38DF1 + 0x1B3, 0x38DF1 + 0x250,
+                    0x38DF1 + 0x2A3, 0x38DF1 + 0x31A, 0x39534 + 0x15):
+        if movie[address:address + 3] != bytes.fromhex("60 cb 03"):
+            raise ValueError(f"Unexpected collection navigation code at {address:#x}")
+        movie[address:address + 3] = bytes.fromhex("26 02 02")  # true
+
+    # Reset focus when entering any tab, including play sets and Toy Box Games.
+    movie[0x43673 + 0x29:0x43673 + 0x39] = bytes.fromhex("d0 24 00 68 e2 07").ljust(16, b"\x02")
+
+    # CoinTab.HideAll clears the glow as well as the hints when a disc is removed.
+    hide_glow = bytes.fromhex("d0 66 b7 04 27 61 dd 0e")  # this.glowStub.visible = false
+    movie[0x39324 + 0x72:0x39324 + 0x7F] = hide_glow.ljust(13, b"\x02")
+
+    # CoinTab.SetGlowActive shows the existing X hint on PC. The A hint opens
+    # disc details only on Plala, so keep its condition while enabling the glow.
+    only_plala = bytes.fromhex("60 cb 03") + branch(0x12, 0x8B, 0xC0)
+    is_hex = bytes.fromhex("5d d0 03 2c f8 19 46 d0 03 01")
+    info_hint = only_plala + is_hex + branch(0x11, 0x88 + len(only_plala) + len(is_hex), 0xC0)
+    movie[0x39534 + 0x88:0x39534 + 0xA7] = info_hint.ljust(0xA7 - 0x88, b"\x02")
+
+    # X reaches this fallback only when the character's costume was not toggled.
+    # Keep Plala's legacy level-up action and route PC X to the focused slot.
+    fallback, remove = 0xC2, 0x1CF
+    plala = bytes.fromhex("60 cb 03")
+    default_x = bytes.fromhex("d1 66 fa 0e 60 4b 66 c5 0a")
+    old_branch = fallback + len(plala) + 4 + len(default_x)
+    replace_in_listener(fallback, 0xEA, plala + branch(0x12, fallback + len(plala), remove)
+                        + default_x + branch(0x19, old_branch, 0x180)
+                        + branch(0x10, old_branch + 4, done))
+
+    # The Lua predicate checks the exact focused slot and refuses empty or
+    # partner-owned slots. Move the highlight only after a successful removal.
+    remove_disc = bytes.fromhex("5d d0 03 2c a8 1f d0 66 e2 07 46 d0 03 02")
+    move_down = bytes.fromhex("d0 4f 9e 08 00")
+    after_remove = remove + len(remove_disc)
+    replace_in_listener(remove, 0x271, remove_disc + branch(0x12, after_remove, done)
+                        + move_down + branch(0x10, after_remove + 4 + len(move_down), done))
 
 
 def patch_hex_slot_labels(movie):
@@ -1520,6 +1788,39 @@ def patch_reader_controls(path, *, native_bumpers=False):
     return zip_replace_checked(stock, {filename: xldb.dumps(sheets)})
 
 
+def add_gamepad_combo_input(sheets):
+    sheet, = sheets
+    columns = {title: index for index, title in enumerate(sheet.rows[1])}
+    name, kind, input_one, input_two = (columns[key] for key in ("Name", "ControlType", "Input1", "Input2"))
+    rows = {row[name]: row for row in sheet.rows[2:]}
+    melee = rows["USE_PROP_filter_Win32"]
+    mouse = rows["MOUSELEFT_Key_Win32"][1]
+    gamepad = rows["Y_Button_Win32"][1]
+    combo_name = "USE_PROP_inputs_Win32"
+    existing = rows.get(combo_name)
+    if existing is not None:
+        if (melee[input_one], existing[kind], existing[input_one], existing[input_two]) != (
+            existing[1], "Combo Any", mouse, gamepad
+        ):
+            raise ValueError("Unexpected combined melee binding")
+        return False
+    if melee[kind] != "Filter" or melee[input_one] != mouse:
+        raise ValueError("Unexpected Win32 melee binding")
+
+    # Feed the normal held state into the game's release and tap watchers.
+    # Leave the original melee filter in place so it still applies its contexts.
+    combo = rows["ATTACK_filter_Win32"].copy()
+    combo[1] = max(row[1] for row in sheet.rows[2:]) + 1
+    combo[name] = combo_name
+    combo[kind] = "Combo Any"
+    combo[columns["Contexts"]] = ""
+    combo[input_one] = mouse
+    combo[input_two] = gamepad
+    sheet.rows.append(combo)
+    melee[input_one] = combo[1]
+    return True
+
+
 def patch_editor_controls(path):
     sys.path[:0] = [str(REFERENCE), str(REFERENCE.parent / "recipes" / "control_tables")]
     import xldb
@@ -1527,8 +1828,13 @@ def patch_editor_controls(path):
 
     stock = path.read_bytes()
     filename = "user_interface_controls_win32.xldb"
+    avatar_filename = "avatar_controls_win32.xldb"
     with ZipFile(BytesIO(stock)) as archive:
         sheets = xldb.parse(archive.read(filename))
+        avatar_sheets = xldb.parse(archive.read(avatar_filename))
+    changes = {}
+    if add_gamepad_combo_input(avatar_sheets):
+        changes[avatar_filename] = xldb.dumps(avatar_sheets)
     sheet, = sheets
     columns = {title: index for index, title in enumerate(sheet.rows[1])}
     name, input_one, input_two = (columns[key] for key in ("Name", "Input1", "Input2"))
@@ -1536,7 +1842,7 @@ def patch_editor_controls(path):
     place = rows["UI_RBN_TB_PLACE_filter"]
     editor_ok = "UI_RBN_TB_OK_filter_Win32"
     if editor_ok in rows and place[input_one] == rows[editor_ok][1]:
-        return stock
+        return zip_replace_checked(stock, changes) if changes else stock
     original_ok = rows["UI_OK_filter"]
     if place[input_one] != original_ok[1]:
         raise ValueError("Unexpected Toy Box placement input")
@@ -1556,7 +1862,8 @@ def patch_editor_controls(path):
     restricted[input_one] = combo[1]
     place[input_one] = restricted[1]
     sheet.rows.extend((combo, restricted))
-    return zip_replace_checked(stock, {filename: xldb.dumps(sheets)})
+    changes[filename] = xldb.dumps(sheets)
+    return zip_replace_checked(stock, changes)
 
 
 def main():
@@ -1565,20 +1872,34 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--guest-costumes", action="store_true", help="share equipped costumes with the second player")
     parser.add_argument("--guest-discs", action="store_true", help="enable separate guest disc selections")
+    parser.add_argument("--language-settings", action="store_true", help="show the language option in the Gold Edition main menu")
+    parser.add_argument("--player-name-settings", action="store_true", help="show the player name option in the Gold Edition main menu")
+    parser.add_argument("--collection-shortcuts", action="store_true", help="enable Y for the filter and X for the focused disc")
     parser.add_argument("--shared-editor-ui", action="store_true", help="patch the shared editor in an existing presentation archive")
     parser.add_argument("--reader-movie", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
                         help="build the companion Virtual Reader movie archive")
     parser.add_argument("--reader-controls", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
                         help="bind the Virtual Reader's keyboard shortcuts")
     parser.add_argument("--editor-controls", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
-                        help="bind the physical controller's placement button in the editor")
+                        help="bind controller placement in the editor and melee in the Win32 control table")
     parser.add_argument("--gateway-data", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
                         help="update player 2's native character warnings")
     arguments = parser.parse_args()
+    if arguments.collection_shortcuts and (arguments.shared_editor_ui or not arguments.guest_discs or not arguments.reader_movie):
+        parser.error("--collection-shortcuts requires --guest-discs and --reader-movie on the stock archive pass")
     if arguments.shared_editor_ui:
+        if arguments.language_settings:
+            parser.error("--language-settings must be used when building from the stock archive")
+        if arguments.player_name_settings:
+            parser.error("--player-name-settings must be used when building from the stock archive")
         patched = patch_shared_editor_archive(arguments.stock)
     else:
-        patched = patch_archive(arguments.stock, guest_costumes=arguments.guest_costumes, guest_discs=arguments.guest_discs)
+        patched = patch_archive(
+            arguments.stock, guest_costumes=arguments.guest_costumes, guest_discs=arguments.guest_discs,
+            language_settings=arguments.language_settings,
+            player_name_settings=arguments.player_name_settings,
+            collection_shortcuts=arguments.collection_shortcuts,
+        )
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     with arguments.output.open("xb") as output:
         output.write(patched)
@@ -1592,7 +1913,7 @@ def main():
         print(hashlib.sha256(warning).hexdigest(), warning_output)
     if arguments.reader_movie:
         stock, movie_output = arguments.reader_movie
-        movie = patch_reader_movie(stock, native_bumpers=arguments.guest_discs)
+        movie = patch_reader_movie(stock, native_bumpers=arguments.guest_discs, collection_shortcuts=arguments.collection_shortcuts)
         movie_output.parent.mkdir(parents=True, exist_ok=True)
         with movie_output.open("xb") as output:
             output.write(movie)

@@ -1,11 +1,14 @@
 """Use the native missing-figure flow and remember the guest's figure for the session."""
 
-from build_toybox_test import CHECK_WORLD, GAME_PLAYERS, GET_IMAGE_BASE, GET_TICK_COUNT_IAT, PREPARE_FIGURE, PRIMARY_PLAYER, rva
+from build_toybox_test import (
+    CHECK_WORLD, GAME_PLAYERS, GET_IMAGE_BASE, GET_TICK_COUNT_IAT, IS_FRONTEND_WORLD,
+    PREPARE_FIGURE, PRIMARY_PLAYER, rva,
+)
 from coop_camera import ACTIVE_VIEWPORT_COUNT, CAMERA_STATE_SIZE
 from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, READER_SKU
 from coop_menu_input import PAUSE_IN_BACKGROUND, READ_MENU_BUMPERS, RESUME_IN_BACKGROUND, USE_MOUSE_TOOL_WHEEL
-from coop_player_slot import FIND_JOIN_PAD, LUA_PUSH_INTEGER, PAD_ID, SLOT_FOR_DEVICE, UNBIND_SLOT
-from coop_single_pad import HANDOFF_DRIVER
+from coop_player_slot import LOOKUP_JOIN_PAD, LUA_PUSH_INTEGER, PAD_ID
+from coop_single_pad import FREE_JOIN_PAD, HANDOFF_DRIVER
 
 
 PROXY_JOIN_PLAYERS = CAMERA_STATE_SIZE
@@ -14,16 +17,23 @@ BACKGROUND_PAUSE_DEPTH = SELECTED_FIGURE + 4
 SAVED_GUEST_PAD = BACKGROUND_PAUSE_DEPTH + 4
 NEXT_REJOIN = SAVED_GUEST_PAD + 4
 WORLD_REJECTED_FIGURE = NEXT_REJOIN + 4
-GUEST_JOIN_STATE_SIZE = WORLD_REJECTED_FIGURE + 4
+JOIN_REQUEST_PENDING = WORLD_REJECTED_FIGURE + 4
+QUEUED_GUEST_PAD = JOIN_REQUEST_PENDING + 4
+QUEUED_GUEST_PLAYERS = QUEUED_GUEST_PAD + 4
+QUEUED_GUEST_ZONE = QUEUED_GUEST_PLAYERS + 4
+GUEST_JOIN_STATE_SIZE = QUEUED_GUEST_ZONE + 4
 
 BEGIN_GUEST_JOIN = 0x5000
 JOIN_AVATAR = 0x5100
 READER_JOIN_COMMAND = 0x5200
 RESUME_GUEST_JOIN = 0x6340
 REMEMBER_GUEST_JOIN = 0x6440
+CLEAR_GUEST_JOIN_ATTEMPT = 0x6470
 FORGET_GUEST_ON_REMOVE = 0x64A0
 FORGET_GUEST_ON_GATEWAY_EXIT = 0x6500
 FORGET_GUEST_FOR_SLOT = 0x6550
+CLEAR_GUEST_REJOIN = 0x6580
+FORGET_GUEST_ON_MENU_EXIT = 0x6640
 GUEST_FIGURE_WARNING = 0x6680
 IS_GUEST_SPAWNING = 0x76C0
 
@@ -41,6 +51,7 @@ FIGURE_WORLD_SKU_ONLY = 7
 READER_RULES = 0x1A89B4C
 USE_READER_RULES = 0x10CDF70
 REMOVE_PLAYER = 0xB2DCA0
+PAUSE_EXIT_GAME = 0xB3CE20
 GET_GATEWAY_PLAYER = 0x4896F0
 REJOIN_RETRY_MS = 1500
 IS_SPAWN_CHOREOGRAPHY_PLAYING = 0xAA0AF0
@@ -48,6 +59,7 @@ IS_SPAWN_CHOREOGRAPHY_PLAYING = 0xAA0AF0
 GUEST_JOIN_POINTERS = (
     (0x165D290, PICK_AVATAR, JOIN_AVATAR),
     (0xB6982D, REMOVE_PLAYER, FORGET_GUEST_ON_REMOVE),
+    (0xB697FB, PAUSE_EXIT_GAME, FORGET_GUEST_ON_MENU_EXIT),
 )
 GUEST_JOIN_CALLS = (
     (0xDC2922, GET_GATEWAY_PLAYER, FORGET_GUEST_ON_GATEWAY_EXIT),
@@ -365,6 +377,8 @@ def guest_resume_hooks(code_rva, state_rva):
     next_attempt = state_rva + NEXT_REJOIN
     tick = rva(GET_TICK_COUNT_IAT)
     forget = code_rva + FORGET_GUEST_FOR_SLOT
+    clear_rejoin = code_rva + CLEAR_GUEST_REJOIN
+    clear_attempt = code_rva + CLEAR_GUEST_JOIN_ATTEMPT
 
     # Reuse the normal join and figure restoration path once the next world
     # can receive a player. Keep waiting if the original controller is away.
@@ -372,6 +386,12 @@ def guest_resume_hooks(code_rva, state_rva):
         push edi
         cmp dword ptr [ebx + {saved_pad}], 0
         je no_resume
+        call {rva(IS_FRONTEND_WORLD)}
+        test al, al
+        jz check_handoff
+        call {clear_rejoin}
+        jmp no_resume
+    check_handoff:
         cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], 0
         jne no_resume
         call {code_rva + CHECK_WORLD}
@@ -382,25 +402,14 @@ def guest_resume_hooks(code_rva, state_rva):
         js no_resume
         mov eax, dword ptr [ebx + {saved_pad}]
         mov dword ptr [ebx + {pad}], eax
-        call {code_rva + FIND_JOIN_PAD}
+        call {code_rva + LOOKUP_JOIN_PAD}
         test eax, eax
         jz no_resume
         mov edi, edx
-        mov ecx, esi
-        push edi
-        call {rva(SLOT_FOR_DEVICE)}
-        cmp eax, 4
-        jae resume_ready
-        push eax
-        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
-        call {rva(PRIMARY_PLAYER)}
-        pop edx
-        cmp eax, edx
-        je resume_ready
-        mov ecx, esi
-        push edx
-        call {rva(UNBIND_SLOT)}
-    resume_ready:
+        mov eax, edi
+        call {code_rva + FREE_JOIN_PAD}
+        test eax, eax
+        jz no_resume
         call dword ptr [ebx + {tick}]
         add eax, {REJOIN_RETRY_MS}
         mov dword ptr [ebx + {next_attempt}], eax
@@ -457,14 +466,42 @@ def guest_resume_hooks(code_rva, state_rva):
         pop edx
         cmp eax, edx
         jne forget_done
-        mov dword ptr [ebx + {saved_pad}], 0
+        jmp {clear_rejoin}
     forget_done:
         ret
+    """
+
+    # Forget the pending drop-in at the main-menu boundary. Keep the chosen
+    # figure so it can still be reused when the guest joins by pressing Start.
+    clear = f"""
+        xor eax, eax
+        mov dword ptr [ebx + {saved_pad}], eax
+        mov dword ptr [ebx + {next_attempt}], eax
+        mov dword ptr [ebx + {state_rva + QUEUED_GUEST_PAD}], eax
+        jmp {clear_attempt}
+    """
+
+    clear_attempt_state = f"""
+        xor eax, eax
+        mov dword ptr [ebx + {state_rva + PROXY_JOIN_PLAYERS}], eax
+        mov dword ptr [ebx + {state_rva + WORLD_REJECTED_FIGURE}], eax
+        mov dword ptr [ebx + {state_rva + JOIN_REQUEST_PENDING}], eax
+        ret
+    """
+    exit_to_menu = f"""
+        push ebx
+        call {base}
+        call {clear_rejoin}
+        pop ebx
+        jmp {rva(PAUSE_EXIT_GAME)}
     """
     return (
         (RESUME_GUEST_JOIN, resume),
         (REMEMBER_GUEST_JOIN, remember),
+        (CLEAR_GUEST_JOIN_ATTEMPT, clear_attempt_state),
         (FORGET_GUEST_ON_REMOVE, explicit_remove),
         (FORGET_GUEST_ON_GATEWAY_EXIT, explicit_gateway_exit),
         (FORGET_GUEST_FOR_SLOT, forget_slot),
+        (CLEAR_GUEST_REJOIN, clear),
+        (FORGET_GUEST_ON_MENU_EXIT, exit_to_menu),
     )

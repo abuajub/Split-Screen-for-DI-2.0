@@ -14,7 +14,7 @@ Player 1 can use a keyboard and mouse or a separate controller. Player 2 needs a
 
 ## Installation and recovery
 
-If you have the prebuilt `Toy Box Test v55` folder, close the game, run `Install.cmd`, and select the folder containing `DisneyInfinity2.exe`. The installer saves and verifies copies of all three files in `Split-Screen Backups` inside the game folder before replacing them. If a replacement fails, it attempts to restore any files it already replaced.
+If you have the prebuilt `Split Screen for DI 2.0 v56` folder, close the game, run `Install.cmd`, and select the folder containing `DisneyInfinity2.exe`. The installer saves and verifies copies of all three files in `Split-Screen Backups` inside the game folder before replacing them. If a replacement fails, it attempts to restore any files it already replaced.
 
 For a manual installation, first copy the following files from the game folder to a backup folder, preserving their directory structure. Then copy the corresponding files from your build into the game folder at the same relative paths.
 

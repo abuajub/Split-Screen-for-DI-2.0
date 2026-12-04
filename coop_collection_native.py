@@ -66,9 +66,18 @@ CALLS = (
 )
 
 
-def avatar_input_hooks(code_rva, state_rva):
+def avatar_input_hooks(code_rva, state_rva, *, guard_guest_spawn=False):
     get_base = code_rva + GET_IMAGE_BASE
     block_keyboard = state_rva + BLOCK_KEYBOARD
+    check_guest_spawn = ""
+    if guard_guest_spawn:
+        from coop_guest_join import IS_GUEST_SPAWNING
+        check_guest_spawn = f"""
+            mov edx, dword ptr [esi]
+            call {code_rva + IS_GUEST_SPAWNING}
+            test eax, eax
+            jnz restore_input_scope
+        """
 
     # Like 1.0, only hide global keyboard state for the duration of the
     # second avatar's input update. The native controller update still runs.
@@ -89,11 +98,13 @@ def avatar_input_hooks(code_rva, state_rva):
         pop edx
         cmp eax, edx
         jne update_avatar
+        {check_guest_spawn}
         mov dword ptr [ebx + {block_keyboard}], 1
     update_avatar:
         mov ecx, esi
         push dword ptr [esp + 16]
         call {rva(UPDATE_AVATAR_INPUT)}
+    restore_input_scope:
         mov dword ptr [ebx + {block_keyboard}], edi
         pop edi
         pop esi
@@ -154,7 +165,7 @@ def avatar_input_hooks(code_rva, state_rva):
     )
 
 
-def collection_hooks(code_rva, state_rva, *, strict_slots=False, remember_figure=False):
+def collection_hooks(code_rva, state_rva, *, strict_slots=False, single_pad=False, remember_figure=False):
     get_base = code_rva + GET_IMAGE_BASE
     peer = code_rva + PEER
     peer_mapper = code_rva + PEER_MAPPER
@@ -171,6 +182,16 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False, remember_figure
         jae other_mapper
         mov edx, dword ptr [ecx + eax*4 + 0x41c]
     """
+    read_mapper_slot = ""
+    if single_pad:
+        from coop_single_pad import HANDOFF_DRIVER
+        read_mapper_slot = f"""
+            cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], ecx
+            jne read_device
+            cmp dword ptr [esi], eax
+            jmp mapper_compared
+        read_device:
+        """
     validate_tag = "je tag_done"
     if strict_slots:
         from coop_player_slot import GET_SLOT
@@ -224,9 +245,8 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False, remember_figure
         ret
     """
 
-    # In 2.0 ButtonWatcher::Evaluate takes the mapper's device from +0x4.
-    # Read the explicitly bound
-    # device to avoid mistaking the fallback keyboard for player 2's pad.
+    # In co-op two action mappers can cache the same old device pointer.
+    # During a handoff, the mapper's logical slot identifies its owner.
     is_peer_mapper = f"""
         push esi
         mov esi, eax
@@ -241,12 +261,14 @@ def collection_hooks(code_rva, state_rva, *, strict_slots=False, remember_figure
         lea edx, [ebx + {rva(WINDOWS_INPUT_VTABLE)}]
         cmp dword ptr [ecx], edx
         jne other_mapper
+        {read_mapper_slot}
         {read_mapper_device}
         test edx, edx
         jz other_mapper
-        xor eax, eax
         cmp dword ptr [esi + 4], edx
+    mapper_compared:
         sete al
+        movzx eax, al
         pop esi
         ret
     other_mapper:

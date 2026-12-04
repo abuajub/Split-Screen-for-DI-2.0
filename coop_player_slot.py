@@ -65,15 +65,22 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
     tag_gateway = state_rva + COSTUME_GATEWAY
     gateway = rva(GATEWAY)
     event_bus = rva(EVENT_BUS)
-    keyboard_only = ""
+    primary_input = ""
     if single_pad:
-        from coop_single_pad import FIND_KEYBOARD, SOLO_DRIVER, SOLO_PRIMARY
-        keyboard_only = f"""
-            cmp dword ptr [ebx + {state_rva + SOLO_DRIVER}], esi
+        from coop_single_pad import FIND_KEYBOARD, FIND_PRIMARY_INPUT, HANDOFF_DRIVER, HANDOFF_PRIMARY
+        primary_input = f"""
+            cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], esi
             jne check_regular_slots
-            cmp dword ptr [ebx + {state_rva + SOLO_PRIMARY}], ebp
+            cmp dword ptr [ebx + {state_rva + HANDOFF_PRIMARY}], ebp
             jne check_regular_slots
+            cmp byte ptr [esi + 0x488], 0
+            jne primary_pad_mode
             call {code_rva + FIND_KEYBOARD}
+            test eax, eax
+            jnz slot_done
+        primary_pad_mode:
+            mov eax, ebp
+            call {code_rva + FIND_PRIMARY_INPUT}
             test eax, eax
             jz use_neutral
             jmp slot_done
@@ -211,7 +218,7 @@ def slot_hooks(code_rva, state_rva, *, single_pad=False):
         mov esi, ecx
         mov ebp, dword ptr [esp + 20]
         call {get_base}
-        {keyboard_only}
+        {primary_input}
         cmp dword ptr [ebx + {pad_id}], 0
         je stock_slot
         call {peer}

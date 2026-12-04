@@ -18,7 +18,7 @@ FOLLOW_SHARED_CAMERA = 0x46D0
 RECORD_DUNGEON_CAMERA = 0x47A0
 FORGET_DUNGEON_CAMERA = 0x4800
 SELECT_DUNGEON_CAMERA = 0x4840
-SELECT_HUB_CAMERA = 0x4910
+IS_LEVEL_SELECT_HUB = 0x4910
 SHARED_INVITE_VIEWPORT = 0x4A60
 
 SHARED_SCREEN_OWNER = ARENA_DISC_STATE_SIZE
@@ -32,8 +32,7 @@ SHARED_CAMERA_TARGET = SHARED_CAMERA_FOCUS + 3 * 4
 SHARED_TOP_DOWN_EYE = SHARED_CAMERA_TARGET + 4
 DUNGEON_CAMERA_RIGS = SHARED_TOP_DOWN_EYE + 4
 DUNGEON_CAMERA_COMPONENTS = DUNGEON_CAMERA_RIGS + 4 * 4
-SHARED_HUB_ZONE = DUNGEON_CAMERA_COMPONENTS + 4 * 4
-CAMERA_STATE_SIZE = SHARED_HUB_ZONE + 4
+CAMERA_STATE_SIZE = DUNGEON_CAMERA_COMPONENTS + 4 * 4
 
 PUSH_CAMERA = 0x12EE310
 POP_CAMERA = 0x12EA100
@@ -87,7 +86,9 @@ CAMERA_CALLS = (
 )
 
 
-def camera_hooks(code_rva, state_rva):
+def camera_hooks(code_rva, state_rva, editor_state_rva):
+    from coop_dungeon_invites import FIND_PENDING_DUNGEON_INVITE
+    from coop_editor import EDITOR_PLAYERS, TICK_SHARED_EDITOR
     from coop_guest_join import PROXY_JOIN_PLAYERS
 
     owner = state_rva + SHARED_SCREEN_OWNER
@@ -101,7 +102,6 @@ def camera_hooks(code_rva, state_rva):
     top_down_eye = state_rva + SHARED_TOP_DOWN_EYE
     dungeon_rigs = state_rva + DUNGEON_CAMERA_RIGS
     dungeon_components = state_rva + DUNGEON_CAMERA_COMPONENTS
-    hub_zone = state_rva + SHARED_HUB_ZONE
     active_counts = rva(SIMPLE_CAMERA_COUNTS)
     get_base = code_rva + GET_IMAGE_BASE
     merge_squared = unpack("<I", pack("<f", MERGE_DISTANCE ** 2))[0]
@@ -114,6 +114,7 @@ def camera_hooks(code_rva, state_rva):
         push edi
         push ebp
         sub esp, 0x2c
+        call {code_rva + TICK_SHARED_EDITOR}
         mov esi, dword ptr [ebx + {rva(GAME_PLAYERS)}]
         cmp esi, dword ptr [ebx + {owner}]
         je check_ready
@@ -123,10 +124,11 @@ def camera_hooks(code_rva, state_rva):
         mov dword ptr [ebx + {shared_pushed}], 0
         mov dword ptr [ebx + {shared_target}], 0
         mov dword ptr [ebx + {top_down_eye}], 0
-        mov dword ptr [ebx + {hub_zone}], 0
     check_ready:
         test esi, esi
         jz camera_done
+        cmp esi, dword ptr [ebx + {editor_state_rva + EDITOR_PLAYERS}]
+        je release_shared
         cmp dword ptr [ebx + {rva(EVENT_BUS)}], 0
         je camera_done
         mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
@@ -161,12 +163,13 @@ def camera_hooks(code_rva, state_rva):
         mov edi, dword ptr [edx + eax + 0x40]
         test edi, edi
         jz release_shared
-
-        call {code_rva + SELECT_HUB_CAMERA}
-        cmp eax, -1
-        je release_shared
+        call {code_rva + FIND_PENDING_DUNGEON_INVITE}
         test eax, eax
-        jnz use_dungeon_camera
+        jnz release_shared
+
+        call {code_rva + IS_LEVEL_SELECT_HUB}
+        test eax, eax
+        jnz release_shared
         mov eax, dword ptr [esp + 0x24]
         mov ecx, dword ptr [esp + 0x20]
         call {code_rva + SELECT_DUNGEON_CAMERA}
@@ -174,7 +177,6 @@ def camera_hooks(code_rva, state_rva):
         je release_shared
         test eax, eax
         je simple_camera
-    use_dungeon_camera:
         mov dword ptr [esp + 0x1c], {DUNGEON_PRESET}
         mov dword ptr [esp + 0x28], eax
         jmp check_world
@@ -648,104 +650,33 @@ def camera_hooks(code_rva, state_rva):
         ret
     """
 
-    # A level-selection hub can install its camera through the scene rather
-    # than through the players' DungeonCrawlCamera components. Sample both
-    # current viewport rigs before merging and retain the chosen rig until
-    # the players separate or leave the hub.
-    select_hub = f"""
-        push ebp
-        push esi
-        push edi
+    # Keep both viewports in the Kyln and Brave level-selection hubs. The
+    # same playset IDs apply in the levels, where the normal merge can run.
+    is_level_select_hub = f"""
         mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
-        mov esi, dword ptr [ecx + 0x168]
         push 0
         push 0
-        push esi
+        push dword ptr [ecx + 0x168]
         lea eax, [ebx + {rva(IS_DUNGEON_HUB)}]
         push eax
         call {rva(WORLD_PROPERTY_BOOL)}
         test al, al
-        jz no_hub_camera
+        jz outside_hub
         mov ecx, dword ptr [ebx + {rva(ZONE_MANAGER)}]
         push 0
         push 0
-        push esi
+        push dword ptr [ecx + 0x168]
         lea eax, [ebx + {rva(PLAYSET_UNIQUE_ID)}]
         push eax
         call {rva(WORLD_PROPERTY_INTEGER)}
         cmp eax, {KYLN_PLAYSET_ID}
-        je check_hub_viewports
+        je level_select_hub
         cmp eax, {BRAVE_PLAYSET_ID}
-        jne no_hub_camera
-    check_hub_viewports:
-        mov eax, dword ptr [ebx + {rva(ACTIVE_VIEWPORT_COUNT)}]
-        cmp eax, 1
-        jne check_split_hub
-        cmp esi, dword ptr [ebx + {hub_zone}]
-        jne hub_stays_split
-        mov eax, dword ptr [ebx + {shared_rig}]
-        test eax, eax
-        jnz hub_selection_done
-        jmp hub_stays_split
-    check_split_hub:
-        cmp eax, 2
-        jne hub_stays_split
-        mov eax, dword ptr [ebx + {rva(VIEWPORTS)}]
-        test eax, eax
-        jz hub_stays_split
-        mov edi, eax
-        mov eax, dword ptr [edi + 0xc]
-        call hub_viewport_rig
-        test eax, eax
-        jz hub_stays_split
-        mov ebp, eax
-        mov eax, dword ptr [edi + 0x1c]
-        call hub_viewport_rig
-        test eax, eax
-        jz hub_stays_split
-        mov ecx, dword ptr [ebx + {rva(CAMERA_MANAGER)}]
-        test ecx, ecx
-        jz hub_stays_split
-        push eax
-        call {rva(GET_CAMERA_RIG)}
-        test eax, eax
-        jz hub_stays_split
-        mov edi, dword ptr [eax]
-        mov ecx, dword ptr [ebx + {rva(CAMERA_MANAGER)}]
-        push ebp
-        call {rva(GET_CAMERA_RIG)}
-        test eax, eax
-        jz hub_stays_split
-        cmp edi, dword ptr [eax]
-        jne hub_stays_split
-        mov dword ptr [ebx + {hub_zone}], esi
-        mov eax, ebp
-        jmp hub_selection_done
-    no_hub_camera:
-        mov dword ptr [ebx + {hub_zone}], 0
-        xor eax, eax
-        jmp hub_selection_done
-    hub_stays_split:
-        mov eax, -1
-    hub_selection_done:
-        pop edi
-        pop esi
-        pop ebp
+        jne outside_hub
+    level_select_hub:
+        mov eax, 1
         ret
-    hub_viewport_rig:
-        test eax, eax
-        jz no_hub_rig
-        mov eax, dword ptr [eax + 0x160]
-        test eax, eax
-        jz no_hub_rig
-        mov eax, dword ptr [eax + 0x14]
-        test eax, eax
-        jz no_hub_rig
-        cmp dword ptr [eax + 8], 15
-        ja no_hub_rig
-        mov eax, dword ptr [eax + 0xc]
-        ret
-    no_hub_rig:
+    outside_hub:
         xor eax, eax
         ret
     """
@@ -785,6 +716,6 @@ def camera_hooks(code_rva, state_rva):
         (FOLLOW_SHARED_CAMERA, follow_shared_camera),
         (RECORD_DUNGEON_CAMERA, record_dungeon), (FORGET_DUNGEON_CAMERA, forget_dungeon),
         (SELECT_DUNGEON_CAMERA, select_dungeon),
-        (SELECT_HUB_CAMERA, select_hub),
+        (IS_LEVEL_SELECT_HUB, is_level_select_hub),
         (SHARED_INVITE_VIEWPORT, invite_viewport),
     )

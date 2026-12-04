@@ -103,6 +103,7 @@ function PauseMenu:BuildList()
 
 def choose_guest_character(text):
     text = replace_once(text, '  VirtualReader.superClass().onEnter(self)\n', '''  self.coopJoining = self.coopGuest and VirtualReader_GetCurrentAvatarSku(player, -1) == 1
+  self.pendingJoinCharacter = nil
   VirtualReader.superClass().onEnter(self)
 ''')
     text = replace_once(text, '  Pause_PauseGame(self.InstanceData.playerNum, false, false)\n', '''  if self.coopGuest and VirtualReader_GetCurrentAvatarSku(self.coopPartner, -2) == 0 then
@@ -153,6 +154,17 @@ end
 
 function VirtualReader:ExitScreen()
   if self.coopJoining then
+    local character = self.pendingJoinCharacter
+    self.pendingJoinCharacter = nil
+    if character then
+      local avatar = self:GetAvailableAvatarData(character)
+      if not avatar or self:IsCharacterInUseByPartner(character)
+          or (self:CharacterLocked(character) and not self:IsCharacterSample(character))
+          or not self:IsIGPValid(character)
+          or VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, avatar.sku_id) ~= 1 then
+        Sfx_Play2D("GenericList_Cancel")
+      end
+    end
     self:RequestExit()
     return
   end
@@ -169,14 +181,11 @@ function VirtualReader:ExitScreen()
   local portraitHandle''')
     return replace_once(text, '        if not self:CharacterLocked(option) or self:IsCharacterSample(option) then\n', '''        if not self:CharacterLocked(option) or self:IsCharacterSample(option) then
           if self.coopJoining then
-            local avatar = self:GetAvailableAvatarData(option)
-            if avatar and self:IsIGPValid(option)
-                and VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, avatar.sku_id) == 1 then
-              self:ExitScreen()
-            else
+            if not self:GetAvailableAvatarData(option) or not self:IsIGPValid(option) then
               Sfx_Play2D("GenericList_Cancel")
+              return
             end
-            return
+            self.pendingJoinCharacter = option
           end
 ''')
 
@@ -438,10 +447,23 @@ function VirtualReader:TabChangedHelper(difference)""")
 """)
 
 
-def hide_guest_mouse_prompt(text):
-    return replace_once(text, '    self:UpdateActionPrompt("Scn_ToggleMouse:67")', '''    if tonumber(Players_NumLocalPlayers()) ~= 2 or Players_IsPlayerFirstLocalPlayer(self.InstanceData.playerNum) then
+def filter_coop_prompts(text, screen):
+    if screen == "hud_controller_prompts_avatar":
+        text = replace_once(text, '    self:UpdateActionPrompt("Scn_ToggleMouse:67")', '''    if tonumber(Players_NumLocalPlayers()) ~= 2 or Players_IsPlayerFirstLocalPlayer(self.InstanceData.playerNum) then
       self:UpdateActionPrompt("Scn_ToggleMouse:67")
     end''')
+    return replace_once(text, "  local icon = self:MapAction(prompt)\n", '''  local player = self.InstanceData.playerNum
+  if platform == "TARGET_WIN32" and player and player >= 0 then
+    if (prompt == "Scn_ToggleMouse" or string.match(prompt, "^Scn_Shoot"))
+        and VirtualReader_GetCurrentAvatarSku(player, -7) == 1 then
+      return
+    end
+    if prompt == "Scn_Pickup" and VirtualReader_GetCurrentAvatarSku(player, -8) > 0 then
+      return
+    end
+  end
+  local icon = self:MapAction(prompt)
+''')
 
 
 def route_challenge_input_by_player(text):
@@ -453,7 +475,116 @@ ChallengeInfo.iconFileDir''', '''  priority = 0,
   playerBasedInput = true
 }
 ChallengeInfo.iconFileDir''')
-    return enable_local_multiplayer_challenges(text)
+    text = enable_local_multiplayer_challenges(text)
+    text = replace_once(text, "function ChallengeInfo:SetList()\n", '''function ChallengeInfo:IsLocalDungeonTravel()
+  local name = self.DataTable.Name
+  if (name ~= "@LevelChangeRequest" and name ~= "LevelChangeRequest")
+      or tonumber(Players_NumLocalPlayers()) ~= 2 or tonumber(Players_NumPlayers()) ~= 2 then
+    return false
+  end
+  local playset = UI_GetZoneMgrString("<current>", "UIPlaysetFilter")
+  if playset == "Kyln" or playset == "Brave" then
+    return true
+  end
+  local zone = UI_GetPlayerZoneName(self.InstanceData.playerNum) or ""
+  local dungeon = zone:lower():match("^tbx_dungeon_(%a+)_")
+  return dungeon == "kyln" or dungeon == "brv"
+end
+
+function ChallengeInfo:AcceptInvitation()
+  if self.submittingInvite or self:IsExitRequested() then
+    return
+  end
+  self.submittingInvite = true
+  if not self:IsLocalDungeonTravel()
+      or Activity_AcceptInvite(self.InstanceData.playerNum, self.DataTable.InviteID, 1) ~= 1 then
+    self.closeOption = "acceptInvite"
+  end
+  self:RequestExit()
+end
+
+function ChallengeInfo:SetList()
+''')
+    text = replace_once(text, "function ChallengeInfo:onEnter()\n", '''function ChallengeInfo:CheckDungeonInvite()
+  local player = self.InstanceData.playerNum
+  if VirtualReader_GetCurrentAvatarSku(player, -8) ~= self.DataTable.InviteID + 1
+      and not self:IsExitRequested() and not self.submittingInvite then
+    self:RequestExit()
+  end
+end
+
+function ChallengeInfo:WatchDungeonInvite()
+  local player = self.InstanceData.playerNum
+  if not self.dungeonInviteTimer and self.DataTable and not self.DataTable.IsHost and self:IsLocalDungeonTravel()
+      and VirtualReader_GetCurrentAvatarSku(player, -8) == self.DataTable.InviteID + 1 then
+    self.dungeonInviteTimer = self:ScheduleTimer("OS_REPEAT", 0.2, "CheckDungeonInvite")
+  end
+end
+
+function ChallengeInfo:onEnter()
+''')
+    text = replace_once(text, "  self.isOnline = IsOnline(self.InstanceData.playerNum)\n", '''  self.isOnline = IsOnline(self.InstanceData.playerNum)
+  self:WatchDungeonInvite()
+''')
+    text = replace_once(text, "  self:Init()\n  self:SetList()\n", '''  self:Init()
+  self:SetList()
+  self:WatchDungeonInvite()
+''')
+    text = replace_once(text, "function ChallengeInfo:onExit()\n", '''function ChallengeInfo:onExit()
+  if self.dungeonInviteTimer then
+    self:RemoveTimer(self.dungeonInviteTimer)
+    self.dungeonInviteTimer = nil
+  end
+''')
+    text = replace_once(text, '''  elseif UI_GetIsChallengeMissionBehavior() then
+    self:AddDataEntry({
+      id = "acceptInvite",''', '''  elseif self:IsLocalDungeonTravel() or UI_GetIsChallengeMissionBehavior() then
+    self:AddDataEntry({
+      id = "acceptInvite",''')
+    text = replace_once(text, '''  elseif key == KeyMap.GN_LST_SELECT and not self.DataTable.IsHost then
+    self.closeOption = "acceptInvite"
+    Activity_AcceptInvite(self.InstanceData.playerNum, self.DataTable.InviteID)
+    self:RequestExit()
+''', '''  elseif key == KeyMap.GN_LST_SELECT and not self.DataTable.IsHost then
+    self:AcceptInvitation()
+''')
+    text = replace_once(text, '''    else
+      self.closeOption = "acceptInvite"
+      self:RequestExit()
+    end
+  end
+end
+
+function ChallengeInfo:ChangeCategory''', '''    else
+      self:AcceptInvitation()
+    end
+  end
+end
+
+function ChallengeInfo:ChangeCategory''')
+    text = replace_once(text, '''    if self.listData[i].text == option then
+      self.closeOption = self.listData[i].id
+''', '''    if self.listData[i].text == option then
+      if self.listData[i].id == "acceptInvite" then
+        self:AcceptInvitation()
+        return
+      end
+      self.closeOption = self.listData[i].id
+''')
+    text = replace_once(text, "function ChallengeInfo:GoBack()\n", """function ChallengeInfo:GoBack()
+  if self.submittingInvite then
+    return
+  end
+""")
+    return replace_once(text, '''  elseif self.closeOption == "acceptInvite" then
+    Activity_AcceptInvite(self.InstanceData.playerNum, self.DataTable.InviteID)
+    Activity_StartActivityInvite(self.InstanceData.playerNum, self.DataTable.Description, self.DataTable.Name, self.DataTable.RouteType, self.DataTable.IsHost)
+''', '''  elseif self.closeOption == "acceptInvite" then
+    self.closeOption = nil
+    local player = self.InstanceData.playerNum
+    Activity_AcceptInvite(player, self.DataTable.InviteID)
+    Activity_StartActivityInvite(player, self.DataTable.Description, self.DataTable.Name, self.DataTable.RouteType, self.DataTable.IsHost)
+''')
 
 
 def enable_local_multiplayer_challenges(text):
@@ -914,6 +1045,218 @@ end""")
 """)
 
 
+def show_rejected_guest_portrait(text):
+    return replace_once(text,
+        "      local avatarIcon = UI_GetAvatarNameForIGPPopup(self.InstanceData.playerNum)\n", """      local player = self.InstanceData.playerNum
+      local rejectedSku = VirtualReader_GetCurrentAvatarSku(player, -9)
+      local rejectedAvatar = rejectedSku > 0 and require("VirtualReaderData"):GetAvatarBySku(rejectedSku)
+      local avatarIcon = rejectedAvatar and rejectedAvatar.Gateway or UI_GetAvatarNameForIGPPopup(player)
+""")
+
+
+def layout_shared_editor(text):
+    position = '  self:CallFlashFunction("_root.SetPosition", handle, position[1], position[2])'
+    centered_position = '''  -- The stock ribbon is anchored from the left in its movie.
+  self:CallFlashFunction("_root.SetPosition", handle, position[1] + 0.23, position[2])'''
+    start = text.find("function CointainerBase:ApplySharedEditorLayout(handle)")
+    if start >= 0:
+        end = text.index("\nend", start)
+        layout = text[start:end]
+        if centered_position in layout:
+            return text
+        return text[:start] + replace_once(layout, position, centered_position) + text[end:]
+    return replace_once(text, "\nfunction CointainerBase:GetChildPositionFromHandle", f"""
+function CointainerBase:ApplySharedEditorLayout(handle)
+  local position = self:getPositionData(self:getScreenData("RibbonToyBox"), "single", 0)
+  self:CallFlashFunction("_root.ClearArgData")
+  self:CallFlashFunction("_root.AddArgDataKeyValue", "numberOfPlayers", 1)
+  self:CallFlashFunction("_root.AddArgDataKeyValue", "orientation", self.orientation)
+  self:CallFlashFunction("_root.AddArgDataKeyValue", "viewport", 0)
+{centered_position}
+  self:CallFlashFunction("_root.HandleViewportChange", handle)
+end
+
+function CointainerBase:GetChildPositionFromHandle""")
+
+
+def use_shared_editor_ui(text):
+    # Older patched archives only shut down the guest editor in Object mode.
+    # Allow actual user exits to shut down Spark mode too, while the ribbon's
+    # internal transition into object editing continues using the same editor.
+    legacy_guest_exit = '''  elseif platform == "TARGET_WIN32" and tonumber(Players_NumLocalPlayers()) == 2
+      and not Players_IsPlayerFirstLocalPlayer(self.InstanceData.playerNum) then
+    Place_StopPlaceMode(self.InstanceData.playerNum, 0, false)
+'''
+    if legacy_guest_exit in text:
+        text = replace_once(text, legacy_guest_exit, "")
+    stock_exit = '''function RibbonToyBox:Exit()
+  self.quitByUser = true
+  if self.doingSparkMode == true then
+    if self.quitOnExit == true then
+      Place_StopPlaceMode(self.InstanceData.playerNum, 0, false)
+    end
+  else
+    Place_SetEditMode(self.InstanceData.playerNum, "RumpusEditorModeObject")
+  end
+  self:RequestExit()
+end'''
+    guest_exit = '''function RibbonToyBox:IsGuestLocalEditor()
+  return platform == "TARGET_WIN32" and tonumber(Players_NumLocalPlayers()) == 2
+      and not Players_IsPlayerFirstLocalPlayer(self.InstanceData.playerNum)
+end
+
+function RibbonToyBox:Exit(keepEditing)
+  self.quitByUser = true
+  if self:IsGuestLocalEditor() and not keepEditing then
+    self.shouldReturnToSpark = false
+    Place_StopPlaceMode(self.InstanceData.playerNum, 0, false)
+  elseif self.doingSparkMode == true then
+    if self.quitOnExit == true then
+      Place_StopPlaceMode(self.InstanceData.playerNum, 0, false)
+    end
+  else
+    Place_SetEditMode(self.InstanceData.playerNum, "RumpusEditorModeObject")
+  end
+  self:RequestExit()
+end'''
+    if guest_exit not in text:
+        text = replace_once(text, stock_exit, guest_exit)
+        text = replace_once(text, "        self.quitByUser = true\n        self:Exit()",
+                            "        self.quitByUser = true\n        self:Exit(true)")
+        text = replace_once(text, '''  Place_StopPlaceMode(self.InstanceData.playerNum, 0, false)
+  self:RequestExit()
+end
+
+function RibbonToyBox:SelectedLockedItem''', '''  if self:IsGuestLocalEditor() then
+    self.shouldReturnToSpark = false
+  end
+  Place_StopPlaceMode(self.InstanceData.playerNum, 0, false)
+  self:RequestExit()
+end
+
+function RibbonToyBox:SelectedLockedItem''')
+    if "function RibbonToyBox:UpdateSharedEditorPresentation()" in text:
+        before = '''      self:CallScreenFunction(container, "ApplySharedEditorLayout", self.InstanceData.handle)
+      self:SetupDisplayData()
+    end'''
+        after = before.replace("      self:SetupDisplayData()", "      self:SetupDisplayData()\n      self:ForceFocus()")
+        return text if after in text else replace_once(text, before, after)
+    update = '''function RibbonToyBox:PlaceUpdate()
+  RibbonToyBox.superClass().PlaceUpdate(self)
+end'''
+    if "local partnerEditorHud = {" in text:
+        start = text.index("local partnerEditorHud = {")
+        end = text.index("\n\nfunction RibbonToyBox:PlaceSelectedItem()", start)
+        text = text[:start] + update + text[end:]
+        text = replace_once(text, '  print("RibbonToyBox: onExit\\n")\n  self:RestoreSharedEditorHud()\n',
+                            '  print("RibbonToyBox: onExit\\n")\n')
+    text = replace_once(text, '''  self:showTime("onEnter.End  ")
+  Place_SetEditMode(self.InstanceData.playerNum, "RumpusEditorModeIdle")
+  Place_SetShouldReturnToSpark(self.InstanceData.playerNum, false)''', '''  self:showTime("onEnter.End  ")
+  Place_SetEditMode(self.InstanceData.playerNum, "RumpusEditorModeIdle")
+  Place_SetShouldReturnToSpark(self.InstanceData.playerNum, false)
+  if platform == "TARGET_WIN32" and tonumber(Players_NumLocalPlayers()) == 2 then
+    self:UpdateSharedEditorPresentation()
+    self.sharedEditorTimer = self:ScheduleTimer("OS_REPEAT", 0.1, "UpdateSharedEditorPresentation")
+  end''')
+    text = replace_once(text, 'if build == "TOYBOX_TOGO" then\n  function RibbonToyBox:MovieLoaded(s)', '''function RibbonToyBox:MovieLoaded(...)
+  RibbonToyBox.superClass().MovieLoaded(self, ...)
+  self.sharedEditorMovieLoaded = true
+  self:UpdateSharedEditorPresentation()
+end
+
+if build == "TOYBOX_TOGO" then
+  function RibbonToyBox:MovieLoaded(s)''')
+    text = replace_once(text, '  print("RibbonToyBox: onExit\\n")\n', '''  print("RibbonToyBox: onExit\\n")
+  if self.sharedEditorTimer ~= nil then
+    self:RemoveTimer(self.sharedEditorTimer)
+    self.sharedEditorTimer = nil
+  end
+  self.sharedEditorMovieLoaded = nil
+  self:RestoreSharedEditorHud()
+''')
+    return replace_once(text, update, update + '''
+
+local partnerEditorHud = {
+  "Player_HUD_Combined", "Player2_HUD_Combined", "HUD_PowerDiskMeter", "hud_radar",
+  "hud_controller_prompts", "hud_controller_prompts_avatar"
+}
+
+function RibbonToyBox:CollectDisplayData()
+  RibbonToyBox.superClass().CollectDisplayData(self)
+  if platform == "TARGET_WIN32" and VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -7) == 1 then
+    -- GetViewportCount uses a zero-based value for the movie.
+    self.DisplayData.numViewports = 0
+  end
+end
+
+function RibbonToyBox:HideSharedEditorHud(name, player)
+  local handle = UI.GetHandleFromName(name, player)
+  if handle ~= UI.INVALID_UI_HANDLE then
+    local screen = UI.GetScreenFromScreenHandle(handle)
+    if screen and screen:IsVisible() then
+      self.sharedEditorHud[handle] = screen
+      screen:Hide()
+    end
+  end
+end
+
+function RibbonToyBox:RestoreSharedEditorHud()
+  if self.sharedEditorHud then
+    for handle, screen in pairs(self.sharedEditorHud) do
+      if UI.GetScreenFromScreenHandle(handle) == screen then
+        screen:Show()
+      end
+    end
+    self.sharedEditorHud = nil
+  end
+  self.sharedEditorLayoutApplied = nil
+end
+
+function RibbonToyBox:UpdateSharedEditorPresentation()
+  local player = self.InstanceData.playerNum
+  if platform ~= "TARGET_WIN32" or VirtualReader_GetCurrentAvatarSku(player, -7) ~= 1 then
+    self:RestoreSharedEditorHud()
+    return
+  end
+  if self.sharedEditorHud == nil then
+    self.sharedEditorHud = {}
+  end
+  if self.sharedEditorMovieLoaded and not self.sharedEditorLayoutApplied then
+    local container = UI.GetDefaultContainerHandle()
+    if container ~= UI.INVALID_UI_HANDLE then
+      self.sharedEditorLayoutApplied = true
+      self:CallScreenFunction(container, "ApplySharedEditorLayout", self.InstanceData.handle)
+      self:SetupDisplayData()
+      self:ForceFocus()
+    end
+  end
+  for _, id in ipairs(ava.splitToTable(Players_GetLocalPlayers(), ",")) do
+    local partner = tonumber(id)
+    if partner and partner ~= player then
+      for _, name in ipairs(partnerEditorHud) do
+        self:HideSharedEditorHud(name, partner)
+      end
+      self:HideSharedEditorHud("hud_Marker", partner)
+    end
+  end
+  self:HideSharedEditorHud("hud_Marker", player)
+  self:HideSharedEditorHud("hud_Marker", -1)
+end''')
+
+
+def patch_shared_editor_archive(path):
+    stock = path.read_bytes()
+    changes = {}
+    with ZipFile(BytesIO(stock)) as archive:
+        for filename, patch in (("containerbase.lua", layout_shared_editor), ("ribbontoybox.lua", use_shared_editor_ui)):
+            source = archive.read(filename).decode("utf-8").replace("\r\n", "\n")
+            changes[filename] = patch(source).replace("\n", "\r\n").encode("utf-8")
+    sys.path.insert(0, str(REFERENCE))
+    from game_files import zip_replace_checked
+    return zip_replace_checked(stock, changes)
+
+
 def patch_archive(path, *, guest_costumes=False, guest_discs=False):
     stock = path.read_bytes()
     if hashlib.sha256(stock).hexdigest() != EXPECTED_SHA256:
@@ -946,10 +1289,13 @@ def patch_archive(path, *, guest_costumes=False, guest_discs=False):
             ("skilltreegrid.lua", use_screen_cursor_requests),
             ("helpbubble.lua", use_screen_cursor_requests),
             ("leaderboard.lua", release_leaderboard_cursor),
-            ("hud_controller_prompts_avatar.lua", hide_guest_mouse_prompt),
+            ("hud_controller_prompts_avatar.lua", lambda source: filter_coop_prompts(source, "hud_controller_prompts_avatar")),
+            ("hud_controller_prompts.lua", lambda source: filter_coop_prompts(source, "hud_controller_prompts")),
         ):
             source = archive.read(filename).decode("utf-8").replace("\r\n", "\n")
             changed = patch(source)
+            if filename == "igp_popup.lua" and guest_discs:
+                changed = show_rejected_guest_portrait(changed)
             if filename == "revive.lua":
                 changed = use_screen_cursor_requests(changed)
                 if guest_discs:
@@ -975,13 +1321,19 @@ def patch_gateway_warning(path):
     filename = "gatewayerrors.lua"
     with ZipFile(BytesIO(stock)) as archive:
         source = archive.read(filename).decode("utf-8").replace("\r\n", "\n")
-    start = source.index("\tDialogType_MissingAvatarDropout =")
-    end = source.index("\tDialogType_MissingPlayset =", start)
-    warning = source[start:end]
-    warning = replace_once(warning, "IGP_MissingAvatarDropout_Desc", "IGP_MissingAvatar_Desc")
-    for field in ("Properties", "PropertyIDs"):
-        warning = replace_once(warning, f'{field} = "DROPOUT"', f'{field} = "VirtualReader,DROPOUT"')
-    changed = (source[:start] + warning + source[end:]).replace("\n", "\r\n").encode("utf-8")
+    for dialog, next_dialog in (
+        ("MissingAvatarDropout", "MissingPlayset"),
+        ("MismatchedToysP2", "MismatchedPlayset"),
+    ):
+        start = source.index(f"\tDialogType_{dialog} =")
+        end = source.index(f"\tDialogType_{next_dialog} =", start)
+        warning = source[start:end]
+        if dialog == "MissingAvatarDropout":
+            warning = replace_once(warning, "IGP_MissingAvatarDropout_Desc", "IGP_MissingAvatar_Desc")
+        for field in ("Properties", "PropertyIDs"):
+            warning = replace_once(warning, f'{field} = "DROPOUT"', f'{field} = "VirtualReader,DROPOUT"')
+        source = source[:start] + warning + source[end:]
+    changed = source.replace("\n", "\r\n").encode("utf-8")
     sys.path.insert(0, str(REFERENCE))
     from game_files import zip_replace_checked
     return zip_replace_checked(stock, {filename: changed})
@@ -1168,20 +1520,65 @@ def patch_reader_controls(path, *, native_bumpers=False):
     return zip_replace_checked(stock, {filename: xldb.dumps(sheets)})
 
 
+def patch_editor_controls(path):
+    sys.path[:0] = [str(REFERENCE), str(REFERENCE.parent / "recipes" / "control_tables")]
+    import xldb
+    from game_files import zip_replace_checked
+
+    stock = path.read_bytes()
+    filename = "user_interface_controls_win32.xldb"
+    with ZipFile(BytesIO(stock)) as archive:
+        sheets = xldb.parse(archive.read(filename))
+    sheet, = sheets
+    columns = {title: index for index, title in enumerate(sheet.rows[1])}
+    name, input_one, input_two = (columns[key] for key in ("Name", "Input1", "Input2"))
+    rows = {row[name]: row for row in sheet.rows[2:]}
+    place = rows["UI_RBN_TB_PLACE_filter"]
+    editor_ok = "UI_RBN_TB_OK_filter_Win32"
+    if editor_ok in rows and place[input_one] == rows[editor_ok][1]:
+        return stock
+    original_ok = rows["UI_OK_filter"]
+    if place[input_one] != original_ok[1]:
+        raise ValueError("Unexpected Toy Box placement input")
+
+    # Keep the existing keyboard inputs and the tutorial restriction. Add
+    # physical A to this editor command without changing other UI actions.
+    next_id = max(row[1] for row in sheet.rows[2:]) + 1
+    combo = rows["OK"].copy()
+    combo[1] = next_id
+    combo[name] = "RBN_TB_OK_Win32"
+    combo[columns["ControlType"]] = "Combo Any"
+    combo[input_one] = original_ok[input_one]
+    combo[input_two] = rows["A_Button_Win32"][1]
+    restricted = original_ok.copy()
+    restricted[1] = next_id + 1
+    restricted[name] = editor_ok
+    restricted[input_one] = combo[1]
+    place[input_one] = restricted[1]
+    sheet.rows.extend((combo, restricted))
+    return zip_replace_checked(stock, {filename: xldb.dumps(sheets)})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stock", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--guest-costumes", action="store_true", help="share equipped costumes with the second player")
     parser.add_argument("--guest-discs", action="store_true", help="enable separate guest disc selections")
+    parser.add_argument("--shared-editor-ui", action="store_true", help="patch the shared editor in an existing presentation archive")
     parser.add_argument("--reader-movie", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
                         help="build the companion Virtual Reader movie archive")
     parser.add_argument("--reader-controls", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
                         help="bind the Virtual Reader's keyboard shortcuts")
+    parser.add_argument("--editor-controls", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
+                        help="bind the physical controller's placement button in the editor")
     parser.add_argument("--gateway-data", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
-                        help="update player 2's native missing-character warning")
+                        help="update player 2's native character warnings")
     arguments = parser.parse_args()
-    patched = patch_archive(arguments.stock, guest_costumes=arguments.guest_costumes, guest_discs=arguments.guest_discs)
+    if arguments.shared_editor_ui:
+        patched = patch_shared_editor_archive(arguments.stock)
+    else:
+        patched = patch_archive(arguments.stock, guest_costumes=arguments.guest_costumes, guest_discs=arguments.guest_discs)
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     with arguments.output.open("xb") as output:
         output.write(patched)
@@ -1203,6 +1600,13 @@ def main():
     if arguments.reader_controls:
         stock, controls_output = arguments.reader_controls
         controls = patch_reader_controls(stock, native_bumpers=arguments.guest_discs)
+        controls_output.parent.mkdir(parents=True, exist_ok=True)
+        with controls_output.open("xb") as output:
+            output.write(controls)
+        print(hashlib.sha256(controls).hexdigest(), controls_output)
+    if arguments.editor_controls:
+        stock, controls_output = arguments.editor_controls
+        controls = patch_editor_controls(stock)
         controls_output.parent.mkdir(parents=True, exist_ok=True)
         with controls_output.open("xb") as output:
             output.write(controls)

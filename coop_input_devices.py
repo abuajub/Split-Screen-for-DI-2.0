@@ -9,7 +9,7 @@ KEYBOARD_DEVICE_VTABLE = 0x15BEE6C
 DEVICE_POINTER = (0x15BEBB8, WINDOWS_INPUT_UPDATE, DEVICE_UPDATE)
 
 
-def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False):
+def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False, editor_mouse=False):
     # Original initialization 0x4a3fd0 links each pad's +0x240 to the
     # KeyControllerInputDriver. Button and axis readers follow that pointer
     # even when a mapper uses an XInput pad. Keep the exact links we clear.
@@ -17,9 +17,15 @@ def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False):
     keyboard = state_rva + 32
     flags = state_rva + 36
     owner = state_rva + 40
+    update_editor_input = ""
+    if editor_mouse:
+        from coop_menu_input import EDITOR_MOUSE_INPUT
+        update_editor_input = f"call {code_rva + EDITOR_MOUSE_INPUT}"
     repair = ""
     track_handoff = ""
     pending_handoff = ""
+    reset_start = ""
+    sync_handoff = ""
     find = f"""
         call {code_rva + PEER}
         cmp eax, 4
@@ -39,11 +45,34 @@ def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False):
     if strict_slots:
         from coop_player_slot import FIND_JOIN_PAD, REPAIR_SLOT, TRACK_COSTUME
         if single_pad:
-            from coop_single_pad import SOLO_DRIVER, TRACK_SOLO
-            track_handoff = f"call {code_rva + TRACK_SOLO}"
+            from coop_single_pad import (
+                ASSIGN_PRIMARY_INPUT, HANDOFF_DRIVER, HANDOFF_PRIMARY, PREVIOUS_START, PRIMARY_INPUT_MODE,
+                RAW_START, REFRESH_PLAYER_MAPPERS, TRACK_HANDOFF, UPDATE_PRIMARY_MODE,
+            )
+            reset_start = f"""
+                mov eax, dword ptr [ebx + {state_rva + RAW_START}]
+                mov dword ptr [ebx + {state_rva + PREVIOUS_START}], eax
+                mov dword ptr [ebx + {state_rva + RAW_START}], 0
+                mov al, byte ptr [esi + 0x488]
+                mov byte ptr [ebx + {state_rva + PRIMARY_INPUT_MODE}], al
+            """
+            track_handoff = f"call {code_rva + TRACK_HANDOFF}"
             pending_handoff = f"""
-                cmp dword ptr [ebx + {state_rva + SOLO_DRIVER}], esi
+                cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], esi
                 je find_reserved_pad
+            """
+            sync_handoff = f"""
+                cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], esi
+                jne handoff_synced
+                call {code_rva + UPDATE_PRIMARY_MODE}
+                call {code_rva + ASSIGN_PRIMARY_INPUT}
+                mov eax, dword ptr [ebx + {state_rva + HANDOFF_PRIMARY}]
+                call {code_rva + REFRESH_PLAYER_MAPPERS}
+                call {code_rva + PEER}
+                cmp eax, 4
+                jae handoff_synced
+                call {code_rva + REFRESH_PLAYER_MAPPERS}
+            handoff_synced:
             """
         repair = f"""
             {track_handoff}
@@ -67,13 +96,15 @@ def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False):
         push edi
         push ebp
         mov esi, ecx
+        call {code_rva + GET_IMAGE_BASE}
+        {reset_start}
         call {rva(WINDOWS_INPUT_UPDATE)}
         push eax
-        call {code_rva + GET_IMAGE_BASE}
 
         lea eax, [ebx + {rva(WINDOWS_INPUT_VTABLE)}]
         cmp dword ptr [esi], eax
         jne input_done
+        {update_editor_input}
         {repair}
         xor edi, edi
         mov ebp, dword ptr [esi + 0x410]
@@ -151,6 +182,7 @@ def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False):
         or dword ptr [ebx + {flags}], ecx
 
     input_done:
+        {sync_handoff}
         pop eax
         pop ebp
         pop edi

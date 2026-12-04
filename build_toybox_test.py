@@ -268,9 +268,15 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     watch_figure = f"call {code_rva + TRACK_FIGURE}" if with_figure else ""
     track_camera = ""
     prepare_guest = ""
+    resume_guest = ""
+    remember_guest = ""
     if arenas_and_discs:
         from coop_camera import CAMERA_TICK
-        track_camera = f"call {code_rva + CAMERA_TICK}"
+        from coop_dungeon_invites import TICK_PRIMARY_INVITE_NOTICE
+        track_camera = f"""
+            call {code_rva + CAMERA_TICK}
+            call {code_rva + TICK_PRIMARY_INVITE_NOTICE}
+        """
     remember_pad = ""
     if strict_slots:
         from coop_player_slot import remember_xinput_device
@@ -322,8 +328,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         jnz poll_done
     """
     if single_pad:
-        from coop_player_slot import PAD_ID
-        from coop_single_pad import CHOOSE_PAD, CONSUMED_START, HANDOFF_PAD, SOLO_REQUEST
+        from coop_single_pad import CHOOSE_PAD, HANDOFF_PAD
         choose_device = f"""
             call {code_rva + CHOOSE_PAD}
             test eax, eax
@@ -331,19 +336,23 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             mov ebp, eax
         """
         handoff = f"""
-            cmp dword ptr [ebx + {state_rva + SOLO_REQUEST}], 0
-            je request_join
             push eax
             call {code_rva + HANDOFF_PAD}
             test eax, eax
             pop eax
             jz poll_done
-        request_join:
-            mov edx, dword ptr [ebx + {state_rva + PAD_ID}]
-            mov dword ptr [ebx + {state_rva + CONSUMED_START}], edx
         """
     if arenas_and_discs:
-        from coop_guest_join import BEGIN_GUEST_JOIN
+        from coop_guest_join import BEGIN_GUEST_JOIN, REMEMBER_GUEST_JOIN, RESUME_GUEST_JOIN
+        resume_guest = f"""
+            call {code_rva + RESUME_GUEST_JOIN}
+            test eax, eax
+            js choose_new_controller
+            mov ebp, eax
+            jmp controller_chosen
+        choose_new_controller:
+        """
+        remember_guest = f"call {code_rva + REMEMBER_GUEST_JOIN}"
         prepare_guest = f"""
             push eax
             call {code_rva + BEGIN_GUEST_JOIN}
@@ -371,7 +380,9 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         lea eax, [ebx + {rva(WINDOWS_INPUT_VTABLE)}]
         cmp dword ptr [esi], eax
         jne poll_done
+        {resume_guest}
         {choose_device}
+    controller_chosen:
         call {check_world}
         test eax, eax
         jz poll_done
@@ -389,6 +400,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         jne poll_done
         mov dword ptr [ebx + {state_rva}], edi
         mov dword ptr [ebx + {state_rva + 4}], eax
+        {remember_guest}
 
     poll_done:
         pop eax
@@ -573,32 +585,53 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     if with_collection:
         from coop_collection_native import collection_hooks
         functions += collection_hooks(
-            code_rva, state_rva, strict_slots=strict_slots, remember_figure=arenas_and_discs,
+            code_rva, state_rva, strict_slots=strict_slots, single_pad=single_pad,
+            remember_figure=arenas_and_discs,
         )
     if isolate_devices:
         from coop_input_devices import device_hook
-        functions += (device_hook(code_rva, state_rva, strict_slots=strict_slots, single_pad=single_pad),)
+        functions += (device_hook(
+            code_rva, state_rva, strict_slots=strict_slots, single_pad=single_pad,
+            editor_mouse=arenas_and_discs,
+        ),)
     if strict_slots:
         from coop_player_slot import slot_hooks
         functions += slot_hooks(code_rva, state_rva, single_pad=single_pad)
     if with_collection:
         from coop_collection_native import avatar_input_hooks
-        functions += avatar_input_hooks(code_rva, state_rva)
+        functions += avatar_input_hooks(code_rva, state_rva, guard_guest_spawn=arenas_and_discs)
     if single_pad:
         from coop_single_pad import single_pad_hooks
         functions += single_pad_hooks(code_rva, state_rva)
     if arenas_and_discs:
         from coop_arenas_discs import arenas_and_discs_hooks
         from coop_camera import camera_hooks
-        from coop_guest_join import BACKGROUND_PAUSE_DEPTH, guest_join_hooks
-        from coop_menu_input import menu_input_hooks
+        from coop_dungeon_invites import (
+            DUNGEON_INVITE_STATE_SIZE, dungeon_invite_hooks, dungeon_invite_notice_hook, primary_invite_notice_hooks,
+        )
+        from coop_editor import shared_editor_hooks
+        from coop_guest_join import (
+            BACKGROUND_PAUSE_DEPTH, GUEST_JOIN_STATE_SIZE,
+            guest_figure_warning_hook, guest_join_hooks, guest_resume_hooks, guest_spawn_hook,
+        )
+        from coop_menu_input import editor_mouse_hook, menu_input_hooks
         functions += arenas_and_discs_hooks(code_rva, state_rva)
-        functions += camera_hooks(code_rva, state_rva)
+        invite_state_rva = state_rva + GUEST_JOIN_STATE_SIZE
+        editor_state_rva = invite_state_rva + DUNGEON_INVITE_STATE_SIZE
+        functions += camera_hooks(code_rva, state_rva, editor_state_rva)
         functions += guest_join_hooks(code_rva, state_rva)
         functions += menu_input_hooks(code_rva, state_rva + BACKGROUND_PAUSE_DEPTH)
-    for offset, source in functions:
+        functions += dungeon_invite_hooks(code_rva, invite_state_rva)
+        functions += guest_resume_hooks(code_rva, state_rva)
+        functions += (guest_spawn_hook(),)
+        functions += (editor_mouse_hook(code_rva),)
+        functions += (guest_figure_warning_hook(code_rva, state_rva),)
+        functions += (dungeon_invite_notice_hook(code_rva),)
+        functions += shared_editor_hooks(code_rva, state_rva, editor_state_rva)
+        functions += primary_invite_notice_hooks(code_rva, invite_state_rva)
+    for offset, source in sorted(functions, key=lambda hook: hook[0]):
         if len(payload) > offset:
-            raise ValueError("The assembled hook exceeds its allotted space")
+            raise ValueError(f"The assembled payload ends at {len(payload):#x}, overlapping the hook at {offset:#x}")
         payload.extend(b"\xcc" * (offset - len(payload)))
         instructions, _ = assembler.asm(source, code_rva + offset, as_bytes=True)
         payload.extend(instructions)
@@ -629,11 +662,15 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
     pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]])
     slots = [(POLL_SLOT, ORIGINAL_POLL, 0), (PENDING_SLOT, ORIGINAL_PENDING, PENDING_HOOK)]
     calls = ()
+    inline_calls = ()
+    byte_patches = ()
     if arenas_and_discs:
         single_pad = True
     if single_pad:
-        from coop_single_pad import SINGLE_PAD_POINTERS
+        from coop_single_pad import KEYBOARD_DEVICE_BRANCH, SINGLE_PAD_CALLS, SINGLE_PAD_POINTERS
         slots.extend(SINGLE_PAD_POINTERS)
+        calls += SINGLE_PAD_CALLS
+        byte_patches = (KEYBOARD_DEVICE_BRANCH,)
         strict_slots = True
     if strict_slots:
         from coop_player_slot import SLOT_POINTER, COSTUME_POINTERS
@@ -655,15 +692,19 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
             )
         else:
             slots.extend(POINTERS)
-        calls = CALLS
+        calls += CALLS
         with_figure = True
     if arenas_and_discs:
         from coop_arenas_discs import DISC_POINTERS, ARENA_DISC_CALLS
         from coop_camera import CAMERA_CALLS
-        from coop_guest_join import GUEST_JOIN_POINTERS
+        from coop_dungeon_invites import DUNGEON_INVITE_CALLS, DUNGEON_INVITE_POINTERS
+        from coop_editor import EDITOR_CALLS, EDITOR_INLINE_CALLS, EDITOR_POINTERS
+        from coop_guest_join import GUEST_JOIN_CALLS, GUEST_JOIN_POINTERS
         from coop_menu_input import MENU_INPUT_CALLS, MENU_INPUT_POINTERS
-        slots.extend(DISC_POINTERS + GUEST_JOIN_POINTERS + MENU_INPUT_POINTERS)
-        calls += ARENA_DISC_CALLS + CAMERA_CALLS + MENU_INPUT_CALLS
+        slots.extend(DISC_POINTERS + GUEST_JOIN_POINTERS + MENU_INPUT_POINTERS + DUNGEON_INVITE_POINTERS)
+        slots.extend(EDITOR_POINTERS)
+        calls += ARENA_DISC_CALLS + CAMERA_CALLS + MENU_INPUT_CALLS + GUEST_JOIN_CALLS + DUNGEON_INVITE_CALLS + EDITOR_CALLS
+        inline_calls = EDITOR_INLINE_CALLS
     relocations = {
         entry.rva for block in pe.DIRECTORY_ENTRY_BASERELOC
         for entry in block.entries if entry.type == 3
@@ -674,9 +715,15 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
     for site, old_target, _ in calls:
         if pe.get_data(rva(site), 5) != b"\xe8" + struct.pack("<i", old_target - site - 5):
             raise ValueError(f"Unexpected call at {site:#x}")
+    for site, expected, _ in inline_calls:
+        if pe.get_data(rva(site), len(expected)) != expected:
+            raise ValueError(f"Unexpected instructions at {site:#x}")
+    for site, expected, _ in byte_patches:
+        if pe.get_data(rva(site), len(expected)) != expected:
+            raise ValueError(f"Unexpected instructions at {site:#x}")
 
     code_rva = aligned(header.SizeOfImage, header.SectionAlignment)
-    code_pages = 6 if arenas_and_discs else 3 if single_pad else 2 if with_collection else 1
+    code_pages = 8 if arenas_and_discs else 3 if single_pad else 2 if with_collection else 1
     state_rva = code_rva + code_pages * header.SectionAlignment
     payload = build_payload(
         code_rva, state_rva, with_figure=with_figure, with_collection=with_collection,
@@ -695,8 +742,10 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         from coop_player_slot import STATE_SIZE
         state_size = STATE_SIZE
     if arenas_and_discs:
+        from coop_dungeon_invites import DUNGEON_INVITE_STATE_SIZE
+        from coop_editor import EDITOR_STATE_SIZE
         from coop_guest_join import GUEST_JOIN_STATE_SIZE
-        state_size = GUEST_JOIN_STATE_SIZE
+        state_size = GUEST_JOIN_STATE_SIZE + DUNGEON_INVITE_STATE_SIZE + EDITOR_STATE_SIZE
     state_raw_size = aligned(state_size, header.FileAlignment)
     code_raw = len(original)
     state_raw = code_raw + code_raw_size
@@ -719,6 +768,14 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
     for site, _, offset in calls:
         displacement = code_rva + offset - rva(site) - 5
         struct.pack_into("<i", image, pe.get_offset_from_rva(rva(site)) + 1, displacement)
+    for site, expected, offset in inline_calls:
+        file_offset = pe.get_offset_from_rva(rva(site))
+        displacement = code_rva + offset - rva(site) - 5
+        replacement = b"\xe8" + struct.pack("<i", displacement)
+        image[file_offset:file_offset + len(expected)] = replacement.ljust(len(expected), b"\x90")
+    for site, expected, replacement in byte_patches:
+        file_offset = pe.get_offset_from_rva(rva(site))
+        image[file_offset:file_offset + len(expected)] = replacement
 
     patched = pefile.PE(data=bytes(image), fast_load=True)
     set_header_value(header, "CheckSum", patched.generate_checksum())

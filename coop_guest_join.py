@@ -1,14 +1,14 @@
 """Use the native missing-figure flow and remember the guest's figure for the session."""
 
 from build_toybox_test import (
-    CHECK_WORLD, GAME_PLAYERS, GET_IMAGE_BASE, GET_TICK_COUNT_IAT, IS_FRONTEND_WORLD,
+    CHECK_WORLD, FRONTEND_LAYER, GAME_PLAYERS, GET_IMAGE_BASE, GET_TICK_COUNT_IAT, IS_FRONTEND_WORLD,
     PREPARE_FIGURE, PRIMARY_PLAYER, rva,
 )
 from coop_camera import ACTIVE_VIEWPORT_COUNT, CAMERA_STATE_SIZE
 from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, READER_SKU
 from coop_menu_input import PAUSE_IN_BACKGROUND, READ_MENU_BUMPERS, RESUME_IN_BACKGROUND, USE_MOUSE_TOOL_WHEEL
-from coop_player_slot import LOOKUP_JOIN_PAD, LUA_PUSH_INTEGER, PAD_ID
-from coop_single_pad import FREE_JOIN_PAD, HANDOFF_DRIVER
+from coop_player_slot import FIND_JOIN_PAD, LUA_PUSH_INTEGER, PAD_ID, SLOT_FOR_DEVICE, UNBIND_SLOT
+from coop_single_pad import HANDOFF_DRIVER
 
 
 PROXY_JOIN_PLAYERS = CAMERA_STATE_SIZE
@@ -25,7 +25,7 @@ GUEST_JOIN_STATE_SIZE = QUEUED_GUEST_ZONE + 4
 
 BEGIN_GUEST_JOIN = 0x5000
 JOIN_AVATAR = 0x5100
-READER_JOIN_COMMAND = 0x5200
+READER_JOIN_COMMAND = 0x51C0
 RESUME_GUEST_JOIN = 0x6340
 REMEMBER_GUEST_JOIN = 0x6440
 CLEAR_GUEST_JOIN_ATTEMPT = 0x6470
@@ -33,7 +33,7 @@ FORGET_GUEST_ON_REMOVE = 0x64A0
 FORGET_GUEST_ON_GATEWAY_EXIT = 0x6500
 FORGET_GUEST_FOR_SLOT = 0x6550
 CLEAR_GUEST_REJOIN = 0x6580
-FORGET_GUEST_ON_MENU_EXIT = 0x6640
+DROP_GUEST_ON_MENU_EXIT = 0x6640
 GUEST_FIGURE_WARNING = 0x6680
 IS_GUEST_SPAWNING = 0x76C0
 
@@ -51,6 +51,7 @@ FIGURE_WORLD_SKU_ONLY = 7
 READER_RULES = 0x1A89B4C
 USE_READER_RULES = 0x10CDF70
 REMOVE_PLAYER = 0xB2DCA0
+REMOVE_PLAYER_VFUNC = 0xC4
 PAUSE_EXIT_GAME = 0xB3CE20
 GET_GATEWAY_PLAYER = 0x4896F0
 REJOIN_RETRY_MS = 1500
@@ -59,9 +60,10 @@ IS_SPAWN_CHOREOGRAPHY_PLAYING = 0xAA0AF0
 GUEST_JOIN_POINTERS = (
     (0x165D290, PICK_AVATAR, JOIN_AVATAR),
     (0xB6982D, REMOVE_PLAYER, FORGET_GUEST_ON_REMOVE),
-    (0xB697FB, PAUSE_EXIT_GAME, FORGET_GUEST_ON_MENU_EXIT),
+    (0xB697FB, PAUSE_EXIT_GAME, DROP_GUEST_ON_MENU_EXIT),
 )
 GUEST_JOIN_CALLS = (
+    (0xFB43F4, PAUSE_EXIT_GAME, DROP_GUEST_ON_MENU_EXIT),
     (0xDC2922, GET_GATEWAY_PLAYER, FORGET_GUEST_ON_GATEWAY_EXIT),
     (0xDC0FA8, STRING_INIT, GUEST_FIGURE_WARNING),
     (0xDC0FF9, STRING_INIT, GUEST_FIGURE_WARNING),
@@ -69,9 +71,11 @@ GUEST_JOIN_CALLS = (
 
 
 def guest_join_hooks(code_rva, state_rva):
-    from coop_dungeon_invites import FIND_PENDING_DUNGEON_INVITE
+    from coop_dungeon_invites import DUNGEON_INVITE_STATE_SIZE, FIND_PENDING_DUNGEON_INVITE
+    from coop_editor import EDITOR_PLAYERS
 
     proxy = state_rva + PROXY_JOIN_PLAYERS
+    editor_players = state_rva + GUEST_JOIN_STATE_SIZE + DUNGEON_INVITE_STATE_SIZE + EDITOR_PLAYERS
     figure = state_rva + SELECTED_FIGURE
     world_rejected = state_rva + WORLD_REJECTED_FIGURE
     base = code_rva + GET_IMAGE_BASE
@@ -201,6 +205,8 @@ def guest_join_hooks(code_rva, state_rva):
         je shared_viewport
         cmp eax, -8
         je dungeon_invite
+        cmp eax, -10
+        je shared_editor
         mov ecx, dword ptr [ebx + {proxy}]
         test ecx, ecx
         jz rejected
@@ -256,6 +262,14 @@ def guest_join_hooks(code_rva, state_rva):
         call {peer}
         cmp eax, 4
         jae rejected
+        jmp check_viewport_count
+    shared_editor:
+        mov eax, dword ptr [ebx + {editor_players}]
+        test eax, eax
+        jz rejected
+        cmp eax, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        jne rejected
+    check_viewport_count:
         cmp dword ptr [ebx + {rva(ACTIVE_VIEWPORT_COUNT)}], 1
         jne rejected
         jmp accepted
@@ -402,14 +416,25 @@ def guest_resume_hooks(code_rva, state_rva):
         js no_resume
         mov eax, dword ptr [ebx + {saved_pad}]
         mov dword ptr [ebx + {pad}], eax
-        call {code_rva + LOOKUP_JOIN_PAD}
+        call {code_rva + FIND_JOIN_PAD}
         test eax, eax
         jz no_resume
         mov edi, edx
-        mov eax, edi
-        call {code_rva + FREE_JOIN_PAD}
-        test eax, eax
-        jz no_resume
+        mov ecx, esi
+        push edi
+        call {rva(SLOT_FOR_DEVICE)}
+        cmp eax, 4
+        jae resume_ready
+        push eax
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        call {rva(PRIMARY_PLAYER)}
+        pop edx
+        cmp eax, edx
+        je resume_ready
+        mov ecx, esi
+        push edx
+        call {rva(UNBIND_SLOT)}
+    resume_ready:
         call dword ptr [ebx + {tick}]
         add eax, {REJOIN_RETRY_MS}
         mov dword ptr [ebx + {next_attempt}], eax
@@ -488,10 +513,22 @@ def guest_resume_hooks(code_rva, state_rva):
         mov dword ptr [ebx + {state_rva + JOIN_REQUEST_PENDING}], eax
         ret
     """
+    # Use the same virtual method as RemovePlayer so the dropout hook can
+    # release the guest's controller and preserve the primary's profile.
     exit_to_menu = f"""
         push ebx
         call {base}
         call {clear_rejoin}
+        call {code_rva + PEER}
+        cmp eax, 4
+        jae exit_game
+        mov ecx, dword ptr [ebx + {rva(FRONTEND_LAYER)}]
+        test ecx, ecx
+        jz exit_game
+        mov edx, dword ptr [ecx]
+        push eax
+        call dword ptr [edx + {REMOVE_PLAYER_VFUNC}]
+    exit_game:
         pop ebx
         jmp {rva(PAUSE_EXIT_GAME)}
     """
@@ -503,5 +540,5 @@ def guest_resume_hooks(code_rva, state_rva):
         (FORGET_GUEST_ON_GATEWAY_EXIT, explicit_gateway_exit),
         (FORGET_GUEST_FOR_SLOT, forget_slot),
         (CLEAR_GUEST_REJOIN, clear),
-        (FORGET_GUEST_ON_MENU_EXIT, exit_to_menu),
+        (DROP_GUEST_ON_MENU_EXIT, exit_to_menu),
     )

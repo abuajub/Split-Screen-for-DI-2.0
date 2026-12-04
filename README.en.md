@@ -12,7 +12,7 @@ A patch for **Disney Infinity 2.0 Gold Edition on Windows** that lets two player
 
 Player 1 can use a keyboard and mouse or a separate controller. When several controllers are connected, player 2 joins using a free XInput controller. The patch also updates cameras, input in menus and the Toy Box editor, and figure and Power Disc selection for the guest.
 
-With one controller, press a key as player 1 first, then hold **Start / Menu** on the controller to join as player 2. Player 1 keeps using the keyboard and mouse.
+With one controller, hold **Start / Menu** for about one second. Player 1 automatically switches to keyboard and mouse, and player 2 takes over the controller.
 
 Choose the game language in **Settings** on the main menu. After you confirm, the game closes and uses the selected language the next time it starts.
 

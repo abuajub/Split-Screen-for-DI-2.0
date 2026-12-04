@@ -19,7 +19,7 @@ ORIGINAL_POLL = 0xAA02E0
 ORIGINAL_PENDING = 0xABE400
 REQUEST_JOIN = 0xABE5D0
 REQUEST_JOIN_SLOT = 0x1695908
-NATIVE_JOIN_GUARD = 0x4CA0
+NATIVE_JOIN_GUARD = 0xE40
 GAME_PLAYERS = 0x1A877C4
 INPUT_DRIVER = 0x19A4094
 ZONE_MANAGER = 0x1A877CC
@@ -333,7 +333,6 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     """
     if single_pad:
         from coop_single_pad import CHOOSE_PAD, HANDOFF_PAD
-        remember_pad = ""
         choose_device = f"""
             xor eax, eax
             call {code_rva + CHOOSE_PAD}
@@ -354,7 +353,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             BEGIN_GUEST_JOIN, CLEAR_GUEST_REJOIN, JOIN_REQUEST_PENDING, QUEUED_GUEST_PAD, QUEUED_GUEST_PLAYERS,
             QUEUED_GUEST_ZONE, RESUME_GUEST_JOIN,
         )
-        from coop_player_slot import LOOKUP_JOIN_PAD, PAD_ID
+        from coop_player_slot import FIND_JOIN_PAD, PAD_ID
         from coop_single_pad import CHOOSE_PAD
 
         queued_pad = state_rva + QUEUED_GUEST_PAD
@@ -398,7 +397,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             jz resume_guest
             mov dword ptr [ebx + {queued_pad}], 0
             mov dword ptr [ebx + {state_rva + PAD_ID}], eax
-            call {code_rva + LOOKUP_JOIN_PAD}
+            call {code_rva + FIND_JOIN_PAD}
             test eax, eax
             jz resume_guest
             mov ebp, edx
@@ -424,9 +423,45 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             jnz pending_done
         check_pending_owner:
         """
-        # All local drop-ins use the physical Start poll and its free-device
-        # check. The native button callback must not bypass that reservation.
-        native_join_guard = ((NATIVE_JOIN_GUARD, "ret 4"),)
+        # A stock XInput callback can queue a request before the poll transfers
+        # the controller. In supported worlds the physical Start poll owns it.
+        native_join_guard = ((NATIVE_JOIN_GUARD, f"""
+            push ebx
+            push esi
+            mov esi, ecx
+            call {get_image_base}
+            call {code_rva + EDITOR_BLOCKS_JOIN}
+            test eax, eax
+            jnz join_deferred
+            mov ecx, dword ptr [ebx + {rva(INPUT_DRIVER)}]
+            test ecx, ecx
+            jz stock_request
+            lea eax, [ebx + {rva(WINDOWS_INPUT_VTABLE)}]
+            cmp dword ptr [ecx], eax
+            jne stock_request
+            mov eax, dword ptr [esp + 12]
+            cmp eax, 11
+            jae stock_request
+            mov eax, dword ptr [ecx + eax*4 + 0x41c]
+            test eax, eax
+            jz stock_request
+            lea ecx, [ebx + {rva(XINPUT_DEVICE_VTABLE)}]
+            cmp dword ptr [eax], ecx
+            jne stock_request
+            call {check_world}
+            test eax, eax
+            jnz join_deferred
+        stock_request:
+            push dword ptr [esp + 12]
+            mov ecx, esi
+            call {rva(REQUEST_JOIN)}
+            cmp dword ptr [esi + 0x38c], 0
+            setne byte ptr [ebx + {state_rva + JOIN_REQUEST_PENDING}]
+        join_deferred:
+            pop esi
+            pop ebx
+            ret 4
+        """),)
         prepare_guest = f"""
             push eax
             call {code_rva + BEGIN_GUEST_JOIN}
@@ -784,12 +819,12 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         from coop_dungeon_invites import DUNGEON_INVITE_CALLS, DUNGEON_INVITE_POINTERS
         from coop_editor import EDITOR_CALLS, EDITOR_INLINE_CALLS, EDITOR_POINTERS
         from coop_guest_join import GUEST_JOIN_CALLS, GUEST_JOIN_POINTERS
-        from coop_menu_input import MENU_INPUT_CALLS, MENU_INPUT_POINTERS
+        from coop_menu_input import MENU_INPUT_CALLS, MENU_INPUT_INLINE_CALLS, MENU_INPUT_POINTERS
         slots.extend(DISC_POINTERS + GUEST_JOIN_POINTERS + MENU_INPUT_POINTERS + DUNGEON_INVITE_POINTERS)
         slots.extend(EDITOR_POINTERS)
         slots.append((REQUEST_JOIN_SLOT, REQUEST_JOIN, NATIVE_JOIN_GUARD))
         calls += ARENA_DISC_CALLS + CAMERA_CALLS + MENU_INPUT_CALLS + GUEST_JOIN_CALLS + DUNGEON_INVITE_CALLS + EDITOR_CALLS
-        inline_calls += EDITOR_INLINE_CALLS
+        inline_calls += EDITOR_INLINE_CALLS + MENU_INPUT_INLINE_CALLS
     if language_settings:
         from coop_language import LANGUAGE_CALLS
         calls += LANGUAGE_CALLS

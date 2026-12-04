@@ -1,37 +1,34 @@
 """The 1.0 mod's Start hold, adapted to the 2.0 input driver."""
 
 from build_toybox_test import (
-    CHECK_WORLD, GAME_PLAYERS, GET_IMAGE_BASE, GET_TICK_COUNT_IAT, PENDING_REQUEST_SERVICE, PRIMARY_PLAYER,
+    CHECK_WORLD, GAME_PLAYERS, GET_IMAGE_BASE, GET_TICK_COUNT_IAT, PRIMARY_PLAYER,
     WINDOWS_INPUT_VTABLE, XINPUT_DEVICE_VTABLE, rva,
 )
-from coop_player_slot import BIND_SLOT, KEYBOARD_DEVICE_VTABLE, LOOKUP_JOIN_PAD, PAD_ID, SLOT_FOR_DEVICE, UNBIND_SLOT
+from coop_player_slot import BIND_SLOT, FIND_JOIN_PAD, KEYBOARD_DEVICE_VTABLE, PAD_ID, SLOT_FOR_DEVICE, UNBIND_SLOT
 
 HANDOFF_DRIVER = 76
 HANDOFF_PRIMARY = 80
-HANDOFF_SHARED_PAD = 84
+HANDOFF_ORIGINAL_DEVICE = 84
 HANDOFF_SINCE = 88
 HANDOFF_JOINED = 92
 CONSUMED_START = 96
 RAW_START = 100
 PREVIOUS_START = 104
 PRIMARY_INPUT_MODE = 108
-KEYBOARD_START = 112
-HANDOFF_RETURN_PAD = 116
-HANDOFF_GUEST_SLOT = 120
+INPUT_MODE_BEFORE_JOIN = 112
 HOLD_DEVICE = 0x90
 HOLD_SINCE = 0xA0
 HOLD_FIRED = 0xB0
 
 CHOOSE_PAD = 0x2000
-CHECK_KEYBOARD_HANDOFF = 0xE40
 FIND_PRIMARY_INPUT = 0x2160
 FIND_KEYBOARD = 0x2200
-FREE_JOIN_PAD = 0x2240
+ASSIGN_PRIMARY_INPUT = 0x2240
 HANDOFF_PAD = 0x2300
-SAMPLE_PAD_START = 0x540
+SAMPLE_PAD_START = 0x2400
 UPDATE_PRIMARY_MODE = 0x2450
 TRACK_HANDOFF = 0x2500
-RESTORE_HANDOFF_PAD = 0x2640
+RESTORE_PRIMARY_INPUT = 0x2640
 MASK_START_RELEASE = 0x2700
 PAUSE_GUARD = 0x2780
 DROPOUT_PROFILE_PORT = 0x28B0
@@ -86,23 +83,22 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
     hold_fired = state_rva + HOLD_FIRED
     driver = state_rva + HANDOFF_DRIVER
     primary = state_rva + HANDOFF_PRIMARY
-    shared_pad = state_rva + HANDOFF_SHARED_PAD
+    original_device = state_rva + HANDOFF_ORIGINAL_DEVICE
     since = state_rva + HANDOFF_SINCE
     joined = state_rva + HANDOFF_JOINED
     consumed = state_rva + CONSUMED_START
     raw_start = state_rva + RAW_START
     previous_start = state_rva + PREVIOUS_START
     input_mode = state_rva + PRIMARY_INPUT_MODE
-    keyboard_start = state_rva + KEYBOARD_START
-    return_pad = state_rva + HANDOFF_RETURN_PAD
-    guest_slot = state_rva + HANDOFF_GUEST_SLOT
+    before_join_mode = state_rva + INPUT_MODE_BEFORE_JOIN
     pad_id = state_rva + PAD_ID
     tick = rva(GET_TICK_COUNT_IAT)
     find_keyboard = code_rva + FIND_KEYBOARD
     find_primary = code_rva + FIND_PRIMARY_INPUT
-    free_pad = code_rva + FREE_JOIN_PAD
+    assign_primary = code_rva + ASSIGN_PRIMARY_INPUT
     refresh_mappers = code_rva + REFRESH_PLAYER_MAPPERS
     primary_mode = code_rva + UPDATE_PRIMARY_MODE
+    find_pad = code_rva + FIND_JOIN_PAD
     get_base = code_rva + GET_IMAGE_BASE
     players = rva(GAME_PLAYERS)
     record_guest = ""
@@ -120,7 +116,7 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         # On the editor-opening frame a fresh physical press can be saved
         # immediately. Ordinary gameplay continues to require a Start hold.
         check_editor_press = f"""
-            cmp byte ptr [esp + 4], 0
+            cmp byte ptr [esp + 8], 0
             je normal_hold
             bt dword ptr [ebx + {previous_start}], eax
             jnc select_device
@@ -167,15 +163,18 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
     choose = f"""
         push edi
         push ebp
-        sub esp, 8
-        mov dword ptr [esp + 4], eax
+        sub esp, 12
+        mov dword ptr [esp + 8], eax
         cmp dword ptr [ebx + {driver}], 0
         jne clear_holds
         call {code_rva + CHECK_WORLD}
         test eax, eax
         jz clear_holds
-        call dword ptr [ebx + {tick}]
+        mov ecx, eax
+        call {rva(PRIMARY_PLAYER)}
         mov dword ptr [esp], eax
+        call dword ptr [ebx + {tick}]
+        mov dword ptr [esp + 4], eax
         xor ebp, ebp
 
     next_device:
@@ -193,18 +192,22 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         bt dword ptr [ebx + {raw_start}], eax
         jnc clear_device
         push eax
-        mov eax, ebp
-        call {free_pad}
+        push ebp
+        mov ecx, esi
+        call {rva(SLOT_FOR_DEVICE)}
         mov edx, eax
         pop eax
         test edx, edx
-        jz clear_device
+        js eligible_device
+        cmp edx, dword ptr [esp]
+        jne clear_device
+    eligible_device:
         {check_editor_press}
         cmp dword ptr [ebx + eax*4 + {hold_device}], edi
         jne begin_hold
         cmp dword ptr [ebx + eax*4 + {hold_fired}], 0
         jne skip_device
-        mov ecx, dword ptr [esp]
+        mov ecx, dword ptr [esp + 4]
         sub ecx, dword ptr [ebx + eax*4 + {hold_since}]
         cmp ecx, {HOLD_MS}
         jb skip_device
@@ -214,7 +217,7 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         mov eax, ebp
         jmp choice_done
     begin_hold:
-        mov ecx, dword ptr [esp]
+        mov ecx, dword ptr [esp + 4]
         mov dword ptr [ebx + eax*4 + {hold_since}], ecx
         mov dword ptr [ebx + eax*4 + {hold_fired}], 0
         mov dword ptr [ebx + eax*4 + {hold_device}], edi
@@ -236,14 +239,15 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
     no_request:
         mov eax, -1
     choice_done:
-        add esp, 8
+        add esp, 12
         pop ebp
         pop edi
         ret
     """
 
-    # In co-op, resolve only the primary player's bound pad or keyboard.
-    # The solo camera can still resolve an unbound pad on the normal roster.
+    # Prefer the primary player's bound pad, then any available pad other
+    # than the guest's. The driver's normal keyboard links remain on those
+    # pads. Use the keyboard directly when no such pad is connected.
     primary_input = f"""
         push edi
         push ebp
@@ -252,8 +256,6 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         call check_pad
         test eax, eax
         jnz primary_input_done
-        cmp dword ptr [ebx + {driver}], esi
-        je primary_keyboard
         xor ebp, ebp
     next_pad:
         mov edx, ebp
@@ -274,7 +276,6 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         inc ebp
         cmp ebp, 11
         jb next_pad
-    primary_keyboard:
         call {find_keyboard}
         jmp primary_input_done
     primary_pad_found:
@@ -298,8 +299,6 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         mov ecx, dword ptr [eax + 0x280]
         cmp ecx, 4
         jae no_pad
-        cmp dword ptr [ebx + {driver}], esi
-        jne pad_done
         inc ecx
         cmp ecx, dword ptr [ebx + {pad_id}]
         jne pad_done
@@ -309,117 +308,36 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         ret
     """
 
-    # Confirm that the primary user is signed in so the native request uses
-    # its guest path. EDX distinguishes an ordinary free pad from the one-pad
-    # keyboard setup, which may have inherited the profile's default port.
-    can_join_on_pad = f"""
-        cmp eax, 11
-        jae unavailable_pad
-        mov ecx, dword ptr [ebx + {rva(PENDING_REQUEST_SERVICE)}]
-        test ecx, ecx
-        jz unavailable_pad
-        mov edx, dword ptr [ecx + 0x28]
-        test edx, edx
-        js unavailable_pad
-        mov edx, dword ptr [esi + eax*4 + 0x41c]
-        test edx, edx
-        jz unavailable_pad
-        lea ecx, [ebx + {rva(XINPUT_DEVICE_VTABLE)}]
-        cmp dword ptr [edx], ecx
-        jne unavailable_pad
-        cmp byte ptr [edx + 0x284], 0
-        je unavailable_pad
-        cmp dword ptr [edx + 0x280], 4
-        jae unavailable_pad
+    # Native controller updates skip unbound slots even when GetDeviceForSlot
+    # has a fallback. Keep the primary slot explicitly bound during co-op.
+    assign = f"""
         push edi
         push ebp
-        mov edi, edx
-        mov ebp, eax
-        push eax
-        mov ecx, esi
-        call {rva(SLOT_FOR_DEVICE)}
-        test eax, eax
-        jns check_keyboard_handoff
-        mov ecx, dword ptr [ebx + {rva(PENDING_REQUEST_SERVICE)}]
-        cmp dword ptr [ecx + 0x28], ebp
-        je check_keyboard_handoff
-        mov eax, edi
-        xor edx, edx
-        jmp availability_checked
-    check_keyboard_handoff:
-        call {code_rva + CHECK_KEYBOARD_HANDOFF}
-    availability_checked:
-        pop ebp
-        pop edi
-        ret
-    unavailable_pad:
-        xor eax, eax
-        ret
-    """
-
-    # The sole controller can be assigned to the guest once keyboard input
-    # has taken focus. No other local slot may own it or the keyboard.
-    keyboard_handoff = f"""
-        push eax
-        mov ecx, dword ptr [ebx + {players}]
-        test ecx, ecx
-        jz denied_owner
-        call {rva(PRIMARY_PLAYER)}
-        cmp eax, 4
-        jae denied_owner
-        pop edx
-        test edx, edx
-        js owner_allowed
-        cmp eax, edx
-        jne deny_handoff
-    owner_allowed:
-        push eax
-        mov ecx, dword ptr [edi + 0x280]
-        bt dword ptr [ebx + {raw_start}], ecx
-        jc check_start_mode
-        cmp byte ptr [ebx + {input_mode}], 0
-        jmp input_checked
-    check_start_mode:
-        bt dword ptr [ebx + {keyboard_start}], ecx
-        setnc al
-        test al, al
-    input_checked:
-        jne denied_owner
-        xor ecx, ecx
-    check_roster:
-        cmp ecx, ebp
-        je next_port
-        mov eax, dword ptr [esi + ecx*4 + 0x41c]
-        test eax, eax
-        jz next_port
-        lea edx, [ebx + {rva(XINPUT_DEVICE_VTABLE)}]
-        cmp dword ptr [eax], edx
-        jne next_port
-        cmp byte ptr [eax + 0x284], 0
-        jne denied_owner
-    next_port:
-        inc ecx
-        cmp ecx, 11
-        jb check_roster
+        mov edi, dword ptr [ebx + {primary}]
+        cmp byte ptr [esi + 0x488], 0
+        jne assign_pad
         call {find_keyboard}
         test eax, eax
-        jz denied_owner
-        push edx
-        mov ecx, esi
-        call {rva(SLOT_FOR_DEVICE)}
-        pop ecx
-        test eax, eax
-        js keyboard_available
-        cmp eax, ecx
-        jne deny_handoff
-    keyboard_available:
+        jnz primary_found
+    assign_pad:
         mov eax, edi
-        mov edx, 1
-        ret
-    denied_owner:
-        add esp, 4
-    deny_handoff:
-        xor eax, eax
+        call {find_primary}
+    primary_found:
+        mov ebp, edx
+        cmp dword ptr [esi + edi*4 + 0x448], ebp
+        je primary_assigned
+        push edi
+        mov ecx, esi
+        call {rva(UNBIND_SLOT)}
+        test ebp, ebp
+        js primary_assigned
+        push ebp
+        push edi
+        mov ecx, esi
+        call {rva(BIND_SLOT)}
+    primary_assigned:
+        pop ebp
+        pop edi
         ret
     """
 
@@ -453,38 +371,33 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         cmp eax, 4
         jae handoff_refused
         mov edi, eax
-        mov eax, ebp
-        call {free_pad}
+        mov ecx, esi
+        push ebp
+        call {rva(SLOT_FOR_DEVICE)}
         test eax, eax
-        jz handoff_refused
-        mov dword ptr [ebx + {shared_pad}], edx
-        mov dword ptr [ebx + {return_pad}], 0
-        mov dword ptr [ebx + {guest_slot}], 0
-        mov eax, dword ptr [eax + 0x280]
-        inc eax
-        mov dword ptr [ebx + {pad_id}], eax
-        mov dword ptr [ebx + {consumed}], eax
+        js record_handoff
+        cmp eax, edi
+        jne handoff_refused
+    record_handoff:
+        xor edx, edx
+        mov eax, dword ptr [esi + edi*4 + 0x448]
+        cmp eax, 11
+        jae save_handoff
+        mov edx, dword ptr [esi + eax*4 + 0x41c]
+    save_handoff:
         mov dword ptr [ebx + {driver}], esi
         mov dword ptr [ebx + {primary}], edi
+        mov dword ptr [ebx + {original_device}], edx
         mov dword ptr [ebx + {joined}], 0
-        cmp dword ptr [ebx + {shared_pad}], 0
-        je start_guest_request
-        cmp dword ptr [esi + edi*4 + 0x448], ebp
-        jne start_guest_request
-        mov eax, dword ptr [esi + ebp*4 + 0x41c]
-        mov dword ptr [ebx + {return_pad}], eax
-        call {find_keyboard}
-        push edx
-        push edi
-        mov ecx, esi
-        call {rva(UNBIND_SLOT)}
-        push edi
-        mov ecx, esi
-        call {rva(BIND_SLOT)}
-    start_guest_request:
+        mov al, byte ptr [esi + 0x488]
+        mov byte ptr [ebx + {before_join_mode}], al
+        mov eax, dword ptr [ebx + {pad_id}]
+        mov dword ptr [ebx + {consumed}], eax
         call dword ptr [ebx + {tick}]
         mov dword ptr [ebx + {since}], eax
+        mov byte ptr [ebx + {input_mode}], 0
         call {primary_mode}
+        call {assign_primary}
         mov eax, edi
         call {refresh_mappers}
         mov eax, 1
@@ -507,20 +420,11 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         jae sample_done
         btr dword ptr [ebx + {raw_start}], ecx
         test eax, eax
-        jnz start_released
+        jnz sample_done
         mov edx, dword ptr [esp + 12]
         test word ptr [edx + 4], {XINPUT_START_MASK}
-        jz start_released
+        jz sample_done
         bts dword ptr [ebx + {raw_start}], ecx
-        bt dword ptr [ebx + {previous_start}], ecx
-        jc sample_done
-        btr dword ptr [ebx + {keyboard_start}], ecx
-        cmp byte ptr [ebx + {input_mode}], 0
-        jne sample_done
-        bts dword ptr [ebx + {keyboard_start}], ecx
-        jmp sample_done
-    start_released:
-        btr dword ptr [ebx + {keyboard_start}], ecx
     sample_done:
         pop ebx
         ret 8
@@ -591,11 +495,6 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         jz track_done
         cmp dword ptr [ecx + 0x9c], 2
         jb maybe_restore
-        call {code_rva + PEER}
-        cmp eax, 4
-        jae track_done
-        inc eax
-        mov dword ptr [ebx + {guest_slot}], eax
         {record_guest}
         mov dword ptr [ebx + {joined}], 1
         jmp track_done
@@ -611,67 +510,91 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         {wait_for_join}
     restore_pad:
         {clear_attempt}
-        call {code_rva + RESTORE_HANDOFF_PAD}
         mov dword ptr [ebx + {driver}], 0
-        mov al, byte ptr [ebx + {input_mode}]
-        mov byte ptr [esi + 0x488], al
-        mov eax, edi
-        call {refresh_mappers}
+        call {find_pad}
+        test eax, eax
+        jz restore_primary
+        mov ecx, esi
+        push edx
+        call {rva(SLOT_FOR_DEVICE)}
+        cmp eax, 4
+        jae restore_primary
+        cmp eax, edi
+        je restore_primary
+        push eax
+        mov ecx, esi
+        call {rva(UNBIND_SLOT)}
+
+    restore_primary:
+        call {code_rva + RESTORE_PRIMARY_INPUT}
         jmp track_done
 
     forget_handoff:
         mov dword ptr [ebx + {driver}], 0
-        mov dword ptr [ebx + {shared_pad}], 0
     track_done:
         pop ebp
         pop edi
         ret
     """
 
-    # Release a remaining binding only if it belongs to the guest that left.
-    # Restore the keyboard player's old pad only if it is still the same pad.
-    restore_handoff_pad = f"""
-        call {code_rva + LOOKUP_JOIN_PAD}
-        test eax, eax
-        jz restore_done
-        push ebp
-        mov ebp, edx
-        push eax
+    restore = f"""
+        push edi
+        mov al, byte ptr [ebx + {input_mode}]
+        cmp dword ptr [ebx + {joined}], 0
+        jne restore_mode
+        mov al, byte ptr [ebx + {before_join_mode}]
+    restore_mode:
+        mov byte ptr [esi + 0x488], al
+        mov ecx, dword ptr [ebx + {original_device}]
+        test ecx, ecx
+        jz no_original
+        xor edx, edx
+    find_original:
+        cmp dword ptr [esi + edx*4 + 0x41c], ecx
+        je check_original
+        inc edx
+        cmp edx, 11
+        jb find_original
+    no_original:
+        mov edx, -1
+        jmp use_guest_pad
+    check_original:
+        lea eax, [ebx + {rva(XINPUT_DEVICE_VTABLE)}]
+        cmp dword ptr [ecx], eax
+        jne use_guest_pad
+        cmp byte ptr [ecx + 0x284], 0
+        jne original_found
+        mov edx, -1
+    use_guest_pad:
+        cmp dword ptr [ebx + {joined}], 0
+        je original_found
         push edx
-        mov ecx, esi
-        call {rva(SLOT_FOR_DEVICE)}
+        call {find_pad}
         test eax, eax
-        js check_original_pad
-        mov edx, dword ptr [ebx + {guest_slot}]
-        dec edx
-        cmp eax, edx
-        jne release_lookup
-        push eax
-        mov ecx, esi
-        call {rva(UNBIND_SLOT)}
-    check_original_pad:
-        mov eax, dword ptr [esp]
-        cmp eax, dword ptr [ebx + {return_pad}]
-        jne release_lookup
-        call {find_keyboard}
-        test eax, eax
-        jz release_lookup
+        jz keep_original
+        add esp, 4
+        mov byte ptr [esi + 0x488], 1
+        jmp original_found
+    keep_original:
+        pop edx
+    original_found:
         cmp dword ptr [esi + edi*4 + 0x448], edx
-        jne release_lookup
+        je refresh_original
+        push edx
         push edi
         mov ecx, esi
         call {rva(UNBIND_SLOT)}
-        push ebp
+        pop edx
+        test edx, edx
+        js refresh_original
+        push edx
         push edi
         mov ecx, esi
         call {rva(BIND_SLOT)}
-    release_lookup:
-        add esp, 4
-        pop ebp
-    restore_done:
-        mov dword ptr [ebx + {shared_pad}], 0
-        mov dword ptr [ebx + {return_pad}], 0
-        mov dword ptr [ebx + {guest_slot}], 0
+    refresh_original:
+        mov eax, edi
+        call {refresh_mappers}
+        pop edi
         ret
     """
 
@@ -824,6 +747,7 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         pop ebx
         jmp {rva(PAUSE_ACTION)}
     """
+
     # A stock drop-in can reach the remove-player handler without passing
     # through our handoff. Save the guest's physical pad before removal changes
     # the roster, and use the same return path as a tracked handoff.
@@ -868,6 +792,13 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
         mov dword ptr [ebx + {primary}], eax
         mov dword ptr [ebx + {driver}], ecx
         mov dword ptr [ebx + {joined}], 1
+        mov edx, dword ptr [ecx + eax*4 + 0x448]
+        xor eax, eax
+        cmp edx, 11
+        jae save_dropout_device
+        mov eax, dword ptr [ecx + edx*4 + 0x41c]
+    save_dropout_device:
+        mov dword ptr [ebx + {original_device}], eax
     dropout_done:
         pop edi
     dropout_recorded:
@@ -911,10 +842,9 @@ def single_pad_hooks(code_rva, state_rva, *, guest_join=False):
     return (
         (REFRESH_PLAYER_MAPPERS, mappers), (WATCHER_DEVICE, watcher_device),
         (UPDATE_KEYBOARD, update_keyboard), (CHOOSE_PAD, choose),
-        (CHECK_KEYBOARD_HANDOFF, keyboard_handoff),
-        (FIND_PRIMARY_INPUT, primary_input), (FIND_KEYBOARD, keyboard), (FREE_JOIN_PAD, can_join_on_pad),
+        (FIND_PRIMARY_INPUT, primary_input), (FIND_KEYBOARD, keyboard), (ASSIGN_PRIMARY_INPUT, assign),
         (HANDOFF_PAD, handoff), (SAMPLE_PAD_START, sample_start), (UPDATE_PRIMARY_MODE, update_mode),
-        (TRACK_HANDOFF, track), (RESTORE_HANDOFF_PAD, restore_handoff_pad), (MASK_START_RELEASE, release), (PAUSE_GUARD, pause),
+        (TRACK_HANDOFF, track), (RESTORE_PRIMARY_INPUT, restore), (MASK_START_RELEASE, release), (PAUSE_GUARD, pause),
         (DROPOUT_PROFILE_PORT, dropout_profile),
         (RECORD_GUEST_DROPOUT, record_dropout), (GUEST_DROPOUT, guest_dropout),
     ) + tuple((offset, route_watcher(original)) for _, original, offset in WATCHER_ROUTES)

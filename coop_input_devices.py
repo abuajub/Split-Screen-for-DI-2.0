@@ -46,7 +46,7 @@ def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False, ed
         from coop_player_slot import FIND_JOIN_PAD, REPAIR_SLOT, TRACK_COSTUME
         if single_pad:
             from coop_single_pad import (
-                HANDOFF_DRIVER, HANDOFF_PRIMARY, PREVIOUS_START, PRIMARY_INPUT_MODE,
+                ASSIGN_PRIMARY_INPUT, HANDOFF_DRIVER, HANDOFF_PRIMARY, PREVIOUS_START, PRIMARY_INPUT_MODE,
                 RAW_START, REFRESH_PLAYER_MAPPERS, TRACK_HANDOFF, UPDATE_PRIMARY_MODE,
             )
             reset_start = f"""
@@ -65,6 +65,7 @@ def device_hook(code_rva, state_rva, *, strict_slots=False, single_pad=False, ed
                 cmp dword ptr [ebx + {state_rva + HANDOFF_DRIVER}], esi
                 jne handoff_synced
                 call {code_rva + UPDATE_PRIMARY_MODE}
+                call {code_rva + ASSIGN_PRIMARY_INPUT}
                 mov eax, dword ptr [ebx + {state_rva + HANDOFF_PRIMARY}]
                 call {code_rva + REFRESH_PLAYER_MAPPERS}
                 call {code_rva + PEER}

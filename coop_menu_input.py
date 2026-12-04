@@ -1,6 +1,9 @@
 """Route menus, editor input and cursor requests to the local player who owns them."""
 
-from build_toybox_test import GAME_PLAYERS, GET_IMAGE_BASE, INPUT_DRIVER, PRIMARY_PLAYER, WINDOWS_INPUT_VTABLE, XINPUT_DEVICE_VTABLE, rva
+from build_toybox_test import (
+    FRONTEND_LAYER, GAME_PLAYERS, GET_IMAGE_BASE, INPUT_DRIVER, IS_FRONTEND_WORLD,
+    PRIMARY_PLAYER, WINDOWS_INPUT_VTABLE, XINPUT_DEVICE_VTABLE, rva,
+)
 from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, PLAYER_OF_AVATAR
 from coop_player_slot import GET_SLOT, LUA_PUSH_INTEGER
 
@@ -16,11 +19,16 @@ EDITOR_CURSOR_OWNER = 0x5900
 ACCEPT_LOCAL_TRAVEL = 0x5D00
 MATCH_TRAVEL_ACTIVITY = 0x5EBC
 EDITOR_MOUSE_INPUT = 0x65A0
+PAUSE_WORLD_FOR_CHARACTER_SCREEN = 0x75A0
 
 LOAD_SCREEN_DEFINITION = 0x124BB70
 COPY_SCREEN_PATH = 0x41AD90
 TOOL_SELECT_NAME = 0x1667320
 COMPARE_STRINGS = 0x42C06F
+FIND_PLAYER_SCREEN = 0x1240C40
+VIRTUAL_READER_SCREEN = 0x15BF18C
+REVIVE_SCREEN = 0x1667424
+WORLD_CLOCK = 0x1A440A0
 PAUSE_EVENT = 0x109E370
 RESUME_EVENT = 0x10A3500
 PAUSE_GAME = 0x12363F0
@@ -59,6 +67,9 @@ MENU_INPUT_CALLS = (
     (0xA9C800, RESUME_EVENT, RESUME_CURSOR_EVENT),
     (0xEF546C, GET_EDITOR_SERVICE, EDITOR_CURSOR_OWNER),
 )
+MENU_INPUT_INLINE_CALLS = (
+    (0x6BDB1C, bytes.fromhex("8b46188b4e10"), PAUSE_WORLD_FOR_CHARACTER_SCREEN),
+)
 MENU_INPUT_POINTERS = tuple(
     entry
     for location in (0x169562C, 0x16957B4, 0x16FE404, 0x16FEC94, 0x16FFEC4)
@@ -67,6 +78,8 @@ MENU_INPUT_POINTERS = tuple(
 
 
 def menu_input_hooks(code_rva, cursor_scope):
+    from coop_editor import EDITOR_SCREEN_DEFINITION
+
     base = code_rva + GET_IMAGE_BASE
     driver = rva(INPUT_DRIVER)
     pad = code_rva + READ_MENU_GAMEPAD
@@ -177,7 +190,7 @@ def menu_input_hooks(code_rva, cursor_scope):
         call {rva(COMPARE_STRINGS)}
         add esp, 8
         test eax, eax
-        jne definition_loaded
+        jne check_editor_definition
         mov eax, dword ptr [esi + 0x34]
         cmp eax, 4
         jae definition_loaded
@@ -200,6 +213,9 @@ def menu_input_hooks(code_rva, cursor_scope):
         push eax
         lea ecx, [esi + 0x20]
         call {rva(COPY_SCREEN_PATH)}
+        jmp definition_loaded
+    check_editor_definition:
+        call {code_rva + EDITOR_SCREEN_DEFINITION}
     definition_loaded:
         pop ebx
         pop esi
@@ -272,6 +288,62 @@ def menu_input_hooks(code_rva, cursor_scope):
         add esp, 4
         dec dword ptr [ebx + {cursor_scope}]
         xor eax, eax
+        ret
+    """
+
+    # Stop the simulation clock while the host's character screen exists.
+    # The UI and real-time clocks continue, and stock pause state stays intact.
+    pause_world_for_character_screen = f"""
+        push ebx
+        push edi
+        call {base}
+        lea eax, [ebx + {rva(WORLD_CLOCK)}]
+        cmp esi, eax
+        jne advance_clock
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        test ecx, ecx
+        jz advance_clock
+        cmp dword ptr [ecx + 0x98], 2
+        jne advance_clock
+        cmp dword ptr [ecx + 0x9c], 2
+        jne advance_clock
+        mov edi, dword ptr [ebx + {rva(FRONTEND_LAYER)}]
+        test edi, edi
+        jz advance_clock
+        call {rva(IS_FRONTEND_WORLD)}
+        test al, al
+        jnz advance_clock
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        call {rva(PRIMARY_PLAYER)}
+        cmp eax, 4
+        jae advance_clock
+        push eax
+        push 0
+        push eax
+        lea edx, [ebx + {rva(VIRTUAL_READER_SCREEN)}]
+        push edx
+        mov ecx, edi
+        call {rva(FIND_PLAYER_SCREEN)}
+        pop edx
+        test eax, eax
+        jnz freeze_clock
+        push 0
+        push edx
+        lea eax, [ebx + {rva(REVIVE_SCREEN)}]
+        push eax
+        mov ecx, edi
+        call {rva(FIND_PLAYER_SCREEN)}
+        test eax, eax
+        jz advance_clock
+    freeze_clock:
+        xor eax, eax
+        mov dword ptr [esi + 0x10], eax
+        mov dword ptr [esi + 0x28], eax
+    advance_clock:
+        pop edi
+        pop ebx
+        mov eax, dword ptr [esi + 0x18]
+        mov ecx, dword ptr [esi + 0x10]
         ret
     """
 
@@ -556,6 +628,7 @@ def menu_input_hooks(code_rva, cursor_scope):
         (RESUME_CURSOR_EVENT, preserve_cursor(RESUME_EVENT)),
         (PAUSE_IN_BACKGROUND, pause_without_cursor),
         (RESUME_IN_BACKGROUND, resume_without_cursor),
+        (PAUSE_WORLD_FOR_CHARACTER_SCREEN, pause_world_for_character_screen),
         (EDITOR_CURSOR_OWNER, editor_cursor),
     )
     hooks += tuple((offset, gate_cursor_driver(target, arg_size)) for _, target, offset, arg_size in CURSOR_DRIVER_METHODS)

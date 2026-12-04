@@ -302,6 +302,15 @@ def use_shared_profile(text):
     return text
 
 
+def use_revive_world_pause(text):
+    guard = '  if platform ~= "TARGET_WIN32" or self.ownsRevivePause then'
+    host_guard = '''  if platform ~= "TARGET_WIN32" or self.ownsRevivePause
+      or (self.coopPartner ~= nil and not self.coopGuest) then'''
+    text = replace_once(text, guard, host_guard)
+    return replace_once(text, 'self:ScheduleTimer("ONE_SHOT", delayTime, "ShowQuitButton")',
+                        'self:ScheduleTimer("OS_ONE_SHOT", delayTime, "ShowQuitButton")')
+
+
 def pause_during_revive(text):
     text = replace_once(text, "function Revive:onEnter()\n", """local revivePauseOwners = 0
 local revivePausedPlayers = {}
@@ -345,9 +354,10 @@ function Revive:onEnter()
     text = replace_once(text, "  Revive.superClass().onEnter(self)\n", """  Revive.superClass().onEnter(self)
   self:AcquireRevivePause()
 """)
-    return replace_once(text, "  Revive.superClass().onExit(self)\n", """  Revive.superClass().onExit(self)
+    text = replace_once(text, "  Revive.superClass().onExit(self)\n", """  Revive.superClass().onExit(self)
   self:ReleaseRevivePause()
 """)
+    return use_revive_world_pause(text)
 
 
 def share_revive_characters(text):
@@ -454,6 +464,11 @@ function VirtualReader:GetButtonLegend()
   if option ~= self.listMode then''')
 
 
+def use_wall_clock_for_collection_input(text):
+    return replace_once(text, 'self:ScheduleTimer("REPEAT", 1 / 60, "PollCollectionBumpers")',
+                        'self:ScheduleTimer("OS_REPEAT", 1 / 60, "PollCollectionBumpers")')
+
+
 def poll_collection_bumpers(text):
     text = replace_once(text, "function VirtualReader:TabChangedHelper(difference)", """function VirtualReader:FocusGained()
   self.collectionHasFocus = true
@@ -488,12 +503,13 @@ function VirtualReader:TabChangedHelper(difference)""")
   end
   if self.coopGuest then
     self:CallFlashFunction("_root.RebuildRibbon", true)""")
-    return replace_once(text, "function VirtualReader:onExit()\n", """function VirtualReader:onExit()
+    text = replace_once(text, "function VirtualReader:onExit()\n", """function VirtualReader:onExit()
   if self.collectionBumperTimer ~= nil then
     self:RemoveTimer(self.collectionBumperTimer)
     self.collectionBumperTimer = nil
   end
 """)
+    return use_wall_clock_for_collection_input(text)
 
 
 def use_collection_shortcuts(text):
@@ -1169,27 +1185,100 @@ def show_rejected_guest_portrait(text):
 """)
 
 
+def show_guest_minigame_figure_warning(text):
+    text = replace_once(text, '''function IGP_Popup:SetUsingTable(t)
+  IGP_Popup.superClass().SetUsingTable(self, t)
+  self.DataTable = t
+end
+
+function IGP_Popup:RefreshData(t)
+  IGP_Popup.superClass().SetUsingTable(self, t)
+  self.DataTable = t
+  self:RefreshBody(t)
+end
+''', '''local function GetGuestMinigameFigureText(t, player)
+  -- The unmodified gateway archive offers only Drop Out on these dialogs.
+  local isFigureDropout = t.ids == "DROPOUT" and (t.iconType == "Player"
+    or t.title == "IGP_MissingAvatar_Title" or t.title == "@IGP_MissingAvatar_Title")
+  if t.ids ~= "VirtualReader,DROPOUT" and not isFigureDropout then
+    return
+  end
+
+  local playset = UI_GetZoneMgrString("<current>", "UIPlaysetFilter")
+  if playset ~= "Brave" and playset ~= "Stitch" and playset ~= "Kyln" and playset ~= "Asgard" then
+    return
+  end
+  local sku = UI_GetZoneMgrInt("<current>", "sku")
+  local skuTitle
+  if sku == 2 then
+    skuTitle = "Scn_Concept_MarvelToyBox"
+  elseif sku == 3 then
+    skuTitle = "GAME_TITLE_DISNEY_SKU"
+  else
+    return
+  end
+
+  local name = Translator_TranslateString(skuTitle, true, player)
+  local title = Translator_TranslateString("IGP_MarvelOnly_Title", true, player)
+  local body = Translator_TranslateString("IGP_MarvelOnly_Desc", true, player)
+  return "#*#" .. title:gsub("<SKU>", name), "#*#" .. body:gsub("<SKU>", name)
+end
+
+function IGP_Popup:SetUsingTable(t)
+  IGP_Popup.superClass().SetUsingTable(self, t)
+  self.DataTable = t
+  self.minigameFigureTitle, self.minigameFigureBody = GetGuestMinigameFigureText(t, self.InstanceData.playerNum)
+end
+
+function IGP_Popup:RefreshData(t)
+  self:SetUsingTable(t)
+  if self.minigameFigureTitle then
+    self:CallFlashFunction("_root.RefreshTitle", self.minigameFigureTitle)
+    self:CallFlashFunction("_root.RefreshBody", self.minigameFigureBody)
+  else
+    self:RefreshBody(t)
+  end
+end
+''')
+    text = replace_once(text, 'function IGP_Popup:GetHeaderData(id, field)\n', '''function IGP_Popup:GetHeaderData(id, field)
+  if self.minigameFigureTitle then
+    if field == "title" then
+      return self.minigameFigureTitle
+    elseif field == "icon" then
+      return IGP_Popup.iconFileDir .. "icon_warning"
+    end
+  end
+''')
+    return replace_once(text, '''  if field == "text" then
+    local body = "BODY"
+''', '''  if field == "text" then
+    if self.minigameFigureBody then
+      return self.minigameFigureBody
+    end
+    local body = "BODY"
+''')
+
+
 def layout_shared_editor(text):
-    position = '  self:CallFlashFunction("_root.SetPosition", handle, position[1], position[2])'
-    legacy_position = '''  -- The stock ribbon is anchored from the left in its movie.
-  self:CallFlashFunction("_root.SetPosition", handle, position[1] + 0.23, position[2])'''
-    if legacy_position in text:
-        text = replace_once(text, legacy_position, position)
-    if "function CointainerBase:ApplySharedEditorLayout(handle)" not in text:
-        text = replace_once(text, "\nfunction CointainerBase:GetChildPositionFromHandle", f"""
-function CointainerBase:ApplySharedEditorLayout(handle)
-  local position = self:getPositionData(self:getScreenData("RibbonToyBox"), "single", 0)
+    layout = """function CointainerBase:ApplySharedEditorLayout(handle, name)
+  local position = self:getPositionData(self:getScreenData(name or "RibbonToyBox"), "single", 0)
   self:CallFlashFunction("_root.ClearArgData")
   self:CallFlashFunction("_root.AddArgDataKeyValue", "numberOfPlayers", 1)
   self:CallFlashFunction("_root.AddArgDataKeyValue", "orientation", self.orientation)
   self:CallFlashFunction("_root.AddArgDataKeyValue", "viewport", 0)
-{position}
+  self:CallFlashFunction("_root.SetPosition", handle, position[1], position[2])
   self:CallFlashFunction("_root.HandleViewportChange", handle)
 end
+"""
+    layout_start = "\nfunction CointainerBase:ApplySharedEditorLayout("
+    next_function = "\nfunction CointainerBase:GetChildPositionFromHandle"
+    if layout_start in text:
+        start = text.index(layout_start)
+        end = text.index(next_function, start)
+        text = text[:start] + "\n" + layout + text[end:]
+    else:
+        text = replace_once(text, next_function, "\n" + layout + next_function)
 
-function CointainerBase:GetChildPositionFromHandle""")
-    # Apply the ribbon's layout from its own movie callback or timer. The
-    # container's viewport change still uses its argument buffer for other screens.
     refresh = "\nfunction CointainerBase:RefreshSharedEditorLayout()"
     if refresh in text:
         start = text.index(refresh)
@@ -1198,7 +1287,39 @@ function CointainerBase:GetChildPositionFromHandle""")
         text = replace_once(text, 'local Allen = require("Allen")\nlocal ava = require("AvaHelpers")',
                             'local Allen = require("Allen")')
         text = text.replace("  self:RefreshSharedEditorLayout()\n", "")
+    stock = '''    if handle ~= UI.INVALID_UI_HANDLE then
+      self:CallFlashFunction("_root.AddArgDataKeyValue", "viewport", viewport)'''
+    shared = '''    if handle ~= UI.INVALID_UI_HANDLE then
+      if platform == "TARGET_WIN32" and playerNum >= 0
+          and (luaName == "RibbonToyBox" or luaName == "hud_perf_meters")
+          and VirtualReader_GetCurrentAvatarSku(playerNum, -10) == 1 then
+        self:ApplySharedEditorLayout(handle, luaName)
+        self:CallFlashFunction("_root.ClearArgData")
+        self:CallFlashFunction("_root.AddArgDataKeyValue", "numberOfPlayers", self.numberOfPlayers)
+        self:CallFlashFunction("_root.AddArgDataKeyValue", "orientation", self.orientation)
+        return
+      end
+      self:CallFlashFunction("_root.AddArgDataKeyValue", "viewport", viewport)'''
+    if shared not in text:
+        text = replace_once(text, stock, shared)
     return text
+
+
+def layout_shared_editor_meter(text):
+    movie_loaded = "  self:InitMovieValues()\n  self:Show()\nend"
+    shared_movie_loaded = """  self:InitMovieValues()
+  local player = self.InstanceData.playerNum
+  if platform == "TARGET_WIN32" and player >= 0 and VirtualReader_GetCurrentAvatarSku(player, -10) == 1 then
+    local container = UI.GetDefaultContainerHandle()
+    if container ~= UI.INVALID_UI_HANDLE then
+      self:CallScreenFunction(container, "ApplySharedEditorLayout", self.InstanceData.handle, "hud_perf_meters")
+    end
+  end
+  self:Show()
+end"""
+    if shared_movie_loaded in text:
+        return text
+    return replace_once(text, movie_loaded, shared_movie_loaded)
 
 
 def keep_shared_editor_movie_callback(text):
@@ -1208,16 +1329,14 @@ def keep_shared_editor_movie_callback(text):
 function RibbonToyBox:MovieLoaded(...)
   loadRibbonMovie(self, ...)
   self.sharedEditorMovieLoaded = true
+  self.sharedEditorLayoutApplied = nil
   self:UpdateSharedEditorPresentation()
 end
 
 '''
-    reload_wrapper = wrapper.replace(
-        "  self.sharedEditorMovieLoaded = true\n",
-        "  self.sharedEditorMovieLoaded = true\n  self.sharedEditorLayoutApplied = nil\n",
-    )
-    if reload_wrapper in text:
-        return replace_once(text, reload_wrapper, wrapper)
+    previous_wrapper = wrapper.replace("  self.sharedEditorLayoutApplied = nil\n", "")
+    if previous_wrapper in text:
+        return replace_once(text, previous_wrapper, wrapper)
     if wrapper in text:
         return text
     old_wrapper = '''function RibbonToyBox:MovieLoaded(...)
@@ -1259,6 +1378,10 @@ def stop_editor_on_back(text):
 
 def use_shared_editor_ui(text):
     text = stop_editor_on_back(keep_shared_editor_movie_callback(text))
+    text = text.replace("VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -7)",
+                        "VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -10)")
+    text = text.replace("VirtualReader_GetCurrentAvatarSku(player, -7)",
+                        "VirtualReader_GetCurrentAvatarSku(player, -10)")
     # Older patched archives only shut down the guest editor in Object mode.
     # Allow actual user exits to shut down Spark mode too, while the ribbon's
     # internal transition into object editing continues using the same editor.
@@ -1361,7 +1484,7 @@ local partnerEditorHud = {
 
 function RibbonToyBox:CollectDisplayData()
   RibbonToyBox.superClass().CollectDisplayData(self)
-  if platform == "TARGET_WIN32" and VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -7) == 1 then
+  if platform == "TARGET_WIN32" and VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -10) == 1 then
     -- GetViewportCount uses a zero-based value for the movie.
     self.DisplayData.numViewports = 0
   end
@@ -1392,7 +1515,7 @@ end
 
 function RibbonToyBox:UpdateSharedEditorPresentation()
   local player = self.InstanceData.playerNum
-  if platform ~= "TARGET_WIN32" or VirtualReader_GetCurrentAvatarSku(player, -7) ~= 1 then
+  if platform ~= "TARGET_WIN32" or VirtualReader_GetCurrentAvatarSku(player, -10) ~= 1 then
     self:RestoreSharedEditorHud()
     return
   end
@@ -1428,8 +1551,13 @@ end''')
 def patch_shared_editor_archive(path):
     stock = path.read_bytes()
     changes = {}
+    patches = (
+        ("containerbase.lua", layout_shared_editor),
+        ("hud_perf_meters.lua", layout_shared_editor_meter),
+        ("ribbontoybox.lua", use_shared_editor_ui),
+    )
     with ZipFile(BytesIO(stock)) as archive:
-        for filename, patch in (("containerbase.lua", layout_shared_editor), ("ribbontoybox.lua", use_shared_editor_ui)):
+        for filename, patch in patches:
             source = archive.read(filename).decode("utf-8").replace("\r\n", "\n")
             changes[filename] = patch(source).replace("\n", "\r\n").encode("utf-8")
     sys.path.insert(0, str(REFERENCE))
@@ -1479,6 +1607,7 @@ def patch_archive(path, *, guest_costumes=False, guest_discs=False, language_set
             changed = patch(source)
             if filename == "igp_popup.lua" and guest_discs:
                 changed = show_rejected_guest_portrait(changed)
+                changed = show_guest_minigame_figure_warning(changed)
             if filename == "revive.lua":
                 changed = use_screen_cursor_requests(changed)
                 if guest_discs:

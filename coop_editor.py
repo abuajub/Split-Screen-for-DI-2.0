@@ -12,7 +12,7 @@ from coop_camera import (
     STRING_INIT, STRING_RELEASE,
 )
 from coop_collection_native import PEER, PLAYER_OF_AVATAR
-from coop_menu_input import COMPARE_STRINGS, GET_AVATAR_EDITOR, GET_OBJECT_EDITOR, READ_MENU_GAMEPAD
+from coop_menu_input import COMPARE_STRINGS, FIND_PLAYER_SCREEN, GET_AVATAR_EDITOR, GET_OBJECT_EDITOR, READ_MENU_GAMEPAD
 from coop_single_pad import CHOOSE_PAD, FIND_PRIMARY_INPUT, GAME_USES_WIN32_CONTROLS, HANDOFF_DRIVER, HANDOFF_JOINED
 
 
@@ -39,7 +39,9 @@ EDITOR_BUTTON_DOWN = 0x7350
 EDITOR_BUTTON_UP = 0x73B0
 EDITOR_BUTTON_QUEUE = 0x7410
 EDITOR_KEY_STICK_AXIS = 0x7470
-EDITOR_RIBBON_INPUT = 0x75A0
+EDITOR_RIBBON_INPUT = 0x1100
+EDITOR_SCREEN_DEFINITION = 0x5F00
+EDITOR_KEYBOARD_MOVIE = 0x5FC0
 CLOSE_SHARED_EDITOR = 0x7740
 RESTORE_EDITOR_VIEW = 0x7800
 ATTACH_EDITOR_COMPONENTS = 0x7890
@@ -57,7 +59,6 @@ QUEUE_JOIN_ON_EDITOR_OPEN = 0x4D00
 EDITOR_BUTTON_ICONS = 0x4D80
 EDITOR_BUTTON_LABELS = 0x4E30
 REMEMBER_EDITOR_ICONS = 0x4FA0
-EDITOR_ARROW_ICONS = 0x7DE0
 
 EDITOR_PLAYERS = 0
 EDITOR_AVATAR = 4
@@ -80,7 +81,6 @@ EDITOR_GAMEPAD_ICONS = 2
 
 OPEN_EDITOR = 0xEF5400
 SET_EDITOR_MODE = 0xEDDBC0
-FIND_PLAYER_SCREEN = 0x1240C40
 CLOSE_EDITOR = 0xEFC920
 EDITOR_REQUEST_NAME = 0x16621BC  # RumpusEditorModeObject
 FIND_OTHER_LOCAL_PLAYER = 0x109A590
@@ -118,16 +118,18 @@ OBJECT_EDITOR_SERVICE_ID = 0x1A6093C
 FIND_WORLD_SERVICE = 0xC34000
 DISPATCH_SCREEN_INPUT = 0x1241A90
 RIBBON_SCREEN_NAME = 0x165D1B4  # RibbonToyBox
+SPARK_SCREEN_NAME = 0x165CCD8  # ModeSelect
+COPY_SCREEN_PATH = 0x41AD90
+SET_SCREEN_PATH = 0x418D50
 
 # Localization keys used by the Toy Box ribbon's Lua legends and movies.
-RIBBON_NAVIGATION_LABEL = b"button_dpad_large\0"
 RIBBON_BUTTON_LABELS = (
     "Legend_Place", "Legend_Place_Exit", "Legend_Place_Undo",
     "Legend_Place_PurchaseY", "Legend_Place_Select", "Legend_place_Delete",
     "Legend_Place_Sell", "Legend_Place_MoveRotate", "Legend_Place_Spark",
     "Legend_AddFavorite", "Legend_RemoveFavorite", "Legend_Info", "Legend_Summon",
     "Btn_Legend_StartWave",
-    "button_filter", "button_keyZ", "button_left", "stick_left",
+    "button_filter", "button_keyZ", "button_left", "stick_left", "button_dpad_large",
 )
 
 # Lua registrations for the editor ribbon's controller commands. The native
@@ -193,7 +195,9 @@ EDITOR_INLINE_CALLS = tuple(
         0xB23CA6, 0xB246C9, 0xB29C1C, 0xB2A329, 0xB2AB4C, 0xB2AB83,
         0xB2B741, 0xF3DB11,
     )
-) + ((0xF3A64A, bytes.fromhex("8b4b108b56048be88b430c"), EDITOR_CAMERA_AXIS),)
+) + (
+    (0xF3A64A, bytes.fromhex("8b4b108b56048be88b430c"), EDITOR_CAMERA_AXIS),
+)
 
 
 def shared_editor_hooks(code_rva, state_rva, editor_state_rva, *, camera_y_calibration=None):
@@ -633,51 +637,88 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva, *, camera_y_calib
         jmp use_dictionary
     ribbon_icons:
         mov eax, dword ptr [ebx + {icon_mode}]
-        cmp eax, {EDITOR_KEYBOARD_ICONS}
-        jne use_dictionary
-        lea edx, [ebx + {labels}]
-        cmp edi, edx
-        jne use_dictionary
-        lea edx, [ebx + {code_rva + EDITOR_ARROW_ICONS}]
-        jmp finish_icons
-    use_dictionary:
-        xor edx, edx
     finish_icons:
         pop edi
         pop esi
         ret
+    use_dictionary:
+        xor eax, eax
+        jmp finish_icons
     stock_icons:
         xor eax, eax
         ret
     """
-    button_labels = RIBBON_NAVIGATION_LABEL + b"\0".join(
+    button_labels = b"\0".join(
         label.encode("ascii") for label in RIBBON_BUTTON_LABELS
     ) + b"\0\0"
     button_label_data = ".byte " + ", ".join(str(byte) for byte in button_labels)
-    # Both stock dictionaries render this navigation prompt as a D-pad.
-    arrow_icons = "".join(
-        f'<img src="img://cbi_keyArrow{key}" width="14" height="14" vspace="-7"/>'
-        for key in ("Left", "Up", "Down", "Right")
-    ).encode("ascii") + b"\0"
-    arrow_icon_data = ".byte " + ", ".join(str(byte) for byte in arrow_icons)
 
-    # Read the host's input mode before the merge can change focus. The input
-    # driver's last-device method returns true for keyboard or mouse.
+    # The stock loader only replaces P1 with the keyboard movie. A merged
+    # editor can still use P2H/P2V, so fill all three paths from the opener's mode.
+    screen_definition = f"""
+        mov eax, dword ptr [ebx + {active_players}]
+        test eax, eax
+        jz screen_done
+        cmp eax, dword ptr [ebx + {players}]
+        jne screen_done
+        mov eax, dword ptr [ebx + {slot}]
+        cmp eax, dword ptr [esi + 0x34]
+        jne screen_done
+        mov eax, dword ptr [esi + 0xc]
+        test eax, eax
+        jz screen_done
+        lea edx, [ebx + {rva(RIBBON_SCREEN_NAME)}]
+        push edx
+        push eax
+        call {rva(COMPARE_STRINGS)}
+        add esp, 8
+        test eax, eax
+        jne screen_done
+        cmp dword ptr [ebx + {icon_mode}], {EDITOR_KEYBOARD_ICONS}
+        jne controller_movie
+        lea eax, [ebx + {code_rva + EDITOR_KEYBOARD_MOVIE}]
+        push eax
+        lea ecx, [esi + 0x18]
+        call {rva(SET_SCREEN_PATH)}
+        jmp copy_movie
+    controller_movie:
+        lea eax, [esi + 0x1c]
+        push eax
+        lea ecx, [esi + 0x18]
+        call {rva(COPY_SCREEN_PATH)}
+    copy_movie:
+        lea eax, [esi + 0x18]
+        push eax
+        lea ecx, [esi + 0x1c]
+        call {rva(COPY_SCREEN_PATH)}
+        lea eax, [esi + 0x18]
+        push eax
+        lea ecx, [esi + 0x20]
+        call {rva(COPY_SCREEN_PATH)}
+    screen_done:
+        ret
+    """
+    keyboard_movie = ".asciz \"Ribbon/List_Ribbon_togo\""
+
+    # Read the host's input mode before the merge can change focus. With a
+    # single pad assigned to the guest, the host's editor is always keyboard.
     remember_icons = f"""
         mov ecx, esi
         call {rva(PRIMARY_PLAYER)}
         cmp eax, ebp
-        mov eax, {EDITOR_GAMEPAD_ICONS}
-        jne store_icons
+        jne gamepad_icons
+        call {code_rva + READ_MENU_GAMEPAD}
+        test eax, eax
+        jz keyboard_icons
         mov ecx, dword ptr [ebx + {rva(INPUT_DRIVER)}]
-        mov eax, {EDITOR_KEYBOARD_ICONS}
-        test ecx, ecx
-        jz store_icons
         mov edx, dword ptr [ecx]
         call dword ptr [edx + 0xb4]
         test al, al
+        jz gamepad_icons
+    keyboard_icons:
         mov eax, {EDITOR_KEYBOARD_ICONS}
-        jne store_icons
+        jmp store_icons
+    gamepad_icons:
         mov eax, {EDITOR_GAMEPAD_ICONS}
     store_icons:
         mov dword ptr [ebx + {icon_mode}], eax
@@ -1156,8 +1197,8 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva, *, camera_y_calib
         jmp {rva(KEYBOARD_TO_AXIS)}
     """
 
-    # Match the ribbon being dispatched. In the merged view its native
-    # screen registration can differ from the editor owner's logical slot.
+    # Keep evaluation and event delivery on the guest's logical slot. The
+    # ribbon compares controllerIdx with its owner even in one viewport.
     ribbon_input = f"""
         push ebx
         push esi
@@ -1184,7 +1225,15 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva, *, camera_y_calib
         call {rva(COMPARE_STRINGS)}
         add esp, 8
         test eax, eax
+        je use_guest_input
+        lea edx, [ebx + {rva(SPARK_SCREEN_NAME)}]
+        push edx
+        push dword ptr [esi + 0xc]
+        call {rva(COMPARE_STRINGS)}
+        add esp, 8
+        test eax, eax
         jne dispatch_ribbon_input
+    use_guest_input:
         mov eax, dword ptr [ebx + {slot}]
         mov dword ptr [esp + 0x18], 1
         mov dword ptr [esp + 0x1c], eax
@@ -1553,7 +1602,8 @@ def shared_editor_hooks(code_rva, state_rva, editor_state_rva, *, camera_y_calib
         (JOIN_BLOCKS_EDITOR, join_in_progress), (QUEUE_JOIN_ON_EDITOR_OPEN, queue_join_on_open),
         (EDITOR_BUTTON_ICONS, button_icons), (EDITOR_BUTTON_LABELS, button_label_data),
         (REMEMBER_EDITOR_ICONS, remember_icons),
-        (EDITOR_ARROW_ICONS, arrow_icon_data),
+        (EDITOR_SCREEN_DEFINITION, screen_definition),
+        (EDITOR_KEYBOARD_MOVIE, keyboard_movie),
         (EDITOR_RIBBON_OPEN, ribbon_open), (GUARD_EDITOR_MODE, guard_editor_mode),
         (CLOSE_SHARED_EDITOR, close_editor),
         (RELEASE_SHARED_EDITOR, release),

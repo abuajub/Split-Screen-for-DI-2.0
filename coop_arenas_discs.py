@@ -622,13 +622,7 @@ def arenas_and_discs_hooks(code_rva, state_rva):
         mov eax, dword ptr [eax]
         call {code_rva + EDITOR_BUTTON_ICONS}
         test eax, eax
-        jz check_guest
-        test edx, edx
-        jz select_icons
-        mov eax, edx
-        pop ebx
-        ret
-    check_guest:
+        jnz select_icons
         call {peer}
         cmp eax, 4
         jae stock_icons

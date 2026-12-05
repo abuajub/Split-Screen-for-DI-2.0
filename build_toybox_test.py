@@ -727,7 +727,9 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
             guest_figure_warning_hook, guest_join_hooks, guest_resume_hooks, guest_spawn_hook,
         )
         from coop_menu_input import editor_mouse_hook, menu_input_hooks
+        from coop_storage import storage_hooks
         functions += arenas_and_discs_hooks(code_rva, state_rva)
+        functions += storage_hooks(code_rva)
         invite_state_rva = state_rva + GUEST_JOIN_STATE_SIZE
         editor_state_rva = invite_state_rva + DUNGEON_INVITE_STATE_SIZE
         functions += camera_hooks(code_rva, state_rva, editor_state_rva)
@@ -820,10 +822,12 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         from coop_editor import EDITOR_CALLS, EDITOR_INLINE_CALLS, EDITOR_POINTERS
         from coop_guest_join import GUEST_JOIN_CALLS, GUEST_JOIN_POINTERS
         from coop_menu_input import MENU_INPUT_CALLS, MENU_INPUT_INLINE_CALLS, MENU_INPUT_POINTERS
+        from coop_storage import STORAGE_CALLS
         slots.extend(DISC_POINTERS + GUEST_JOIN_POINTERS + MENU_INPUT_POINTERS + DUNGEON_INVITE_POINTERS)
         slots.extend(EDITOR_POINTERS)
         slots.append((REQUEST_JOIN_SLOT, REQUEST_JOIN, NATIVE_JOIN_GUARD))
         calls += ARENA_DISC_CALLS + CAMERA_CALLS + MENU_INPUT_CALLS + GUEST_JOIN_CALLS + DUNGEON_INVITE_CALLS + EDITOR_CALLS
+        calls += STORAGE_CALLS
         inline_calls += EDITOR_INLINE_CALLS + MENU_INPUT_INLINE_CALLS
     if language_settings:
         from coop_language import LANGUAGE_CALLS
@@ -851,8 +855,8 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
             raise ValueError(f"Unexpected instructions at {site:#x}")
 
     code_rva = aligned(header.SizeOfImage, header.SectionAlignment)
-    code_pages = 8 if arenas_and_discs or language_settings else 3 if single_pad else 2 if with_collection else 1
-    if player_name_settings:
+    code_pages = 8 if language_settings else 3 if single_pad else 2 if with_collection else 1
+    if arenas_and_discs or player_name_settings:
         code_pages = 10
     state_rva = code_rva + code_pages * header.SectionAlignment
     state_size = 28 if with_figure else 8

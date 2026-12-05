@@ -105,7 +105,7 @@ def only_one_collection(text):
     return text
 
 
-def hide_guest_feats(text):
+def use_host_progress_menus(text):
     text = replace_once(text, '''  elseif self.closeOption == "Scn_Pause_Options" then
     self:AddScreen({
       screenName = "InGameSettingsMenu"
@@ -115,8 +115,10 @@ def hide_guest_feats(text):
       playerNum = self.InstanceData.playerNum
     })''')
     text = replace_once(text, 'function PauseMenu:BuildList()\n', '''function PauseMenu:AddListButton(id, ...)
-  if id == "Scn_ChallengeLog"
+  if platform == "TARGET_WIN32"
+      and (id == "Scn_ChallengeLog" or id == "SharedText_Save" or id == "SharedText_Load")
       and tonumber(Players_NumLocalPlayers()) == 2
+      and tonumber(Players_NumPlayers()) == 2
       and not Players_IsPlayerFirstLocalPlayer(self.InstanceData.playerNum) then
     return
   end
@@ -153,12 +155,29 @@ function PauseMenu:IsHost()
 
 
 def keep_local_coop_feats_open(text):
+    text = replace_once(text, '''function FeatList:SetData(t)
+  self.DataTable = t''', '''function FeatList:SetData(t)
+  self.DataTable = t or {}
+  self.DataTable.FeatListData = self.DataTable.FeatListData or {}
+  self.selectedId = tonumber(self.selectedId) or 1''')
+    text = replace_once(text, '''  self:SetFeatsMenu()
+  self:SetFeatDetailsTable()''', '''  self:SetFeatsMenu()
+  self:SetFeatDetailsTable()
+  if self.localCoop and self.featsDetailsPanelHandle then
+    self:RebuildDetailsPanel()
+  end''')
     text = replace_once(text, '''function FeatList:onEnter()
   FeatList.superClass().onEnter(self)''', '''local KeyMap = require("KeyMap")
 
 function FeatList:onEnter()
-  self.localCoop = platform == "TARGET_WIN32" and tonumber(Players_NumLocalPlayers()) == 2
+  self.localCoop = platform == "TARGET_WIN32"
+      and tonumber(Players_NumLocalPlayers()) == 2
+      and tonumber(Players_NumPlayers()) == 2
   FeatList.superClass().onEnter(self)''')
+    text = replace_once(text, '''  needsInput = true,
+  doesLocTest = true,''', '''  needsInput = true,
+  playerBasedInput = true,
+  doesLocTest = true,''')
     text = replace_once(text, '''function FeatList:onKeyDown(key)
   if self.numViews == 0 then''', '''function FeatList:onKeyDown(key)
   if self.localCoop then
@@ -275,11 +294,116 @@ end
 
 function FeatList:onExit()
   if self.localCoop then
+    local details = self.featsDetailsPanelHandle and UI.GetScreenFromScreenHandle(self.featsDetailsPanelHandle)
+    if details and not details:IsExitRequested() then
+      details:RequestExit()
+    end
+    self.featsDetailsPanelHandle = nil
     local agentHandle = Players.GetAvatarFromPlayerId(self.InstanceData.playerNum)
     SendMessageToHelpManager("MissionLogClosed", "", agentHandle)
   end
   FeatList.superClass().onExit(self)
 end''')
+
+
+def keep_save_load_on_host(text):
+    return replace_once(text, '''  local localPlayers = ava.splitToTable(localPlayerStr, ",")
+  for i, v in ipairs(localPlayers) do
+    local playerId = tonumber(v)
+    if playerId ~= hostID then
+      self.pausedLocalPlayer = playerId''', '''  local localCoop = platform == "TARGET_WIN32"
+      and not System_InFrontEndOld()
+      and tonumber(Players_NumPlayers()) == 2
+      and tonumber(Players_NumLocalPlayers()) == 2
+  local localPlayers = ava.splitToTable(localPlayerStr, ",")
+  for _, v in ipairs(localPlayers) do
+    local playerId = tonumber(v)
+    if playerId and ((localCoop and not Players_IsPlayerFirstLocalPlayer(playerId)
+        and playerId ~= self.InstanceData.playerNum) or (not localCoop and playerId ~= hostID)) then
+      self.pausedLocalPlayer = playerId''')
+
+
+def release_failed_load(text):
+    text = replace_once(text, '''  local t = self.listData[indx]
+  local res, msg
+  local slotlevel = self.slotlevel or t.slotlevel''', '''  local t = self.pendingLoadItem or self.listData[indx]
+  self.pendingLoadItem = nil
+  if not t then
+    self:HandleLoadLevelResult(0)
+    return
+  end
+  local res, msg
+  local slotlevel = self.slotlevel or t.slotlevel''')
+    text = replace_once(text, '''  if not isToybox and UGC_CloudSaveByDefault() then
+    self.LoadLevelResultTimer''', '''  if res == 1 and not isToybox and UGC_CloudSaveByDefault() then
+    self.LoadLevelResultTimer''')
+    text = replace_once(text, '''  done, res = SaveLoad_GetLoadResult()''', '''  local done, res, msg = SaveLoad_GetLoadResult()''')
+    return replace_once(text, '''function GameSaveLoadUGCBase:HandleLoadLevelResult(res, msg)
+  if res ~= 1 then
+    self.UGCBase_Loading = false
+    self.MessagePopup.title = "Scn_ErrorPopup_Title"
+    self.MessagePopup.body = msg''', '''function GameSaveLoadUGCBase:HandleLoadLevelResult(res, msg)
+  if res ~= 1 then
+    self.UGCBase_Loading = false
+    self.MessagePopup.title = "Scn_ErrorPopup_Title"
+    self.MessagePopup.body = msg or ""''')
+
+
+def recover_load_screen(text):
+    text = replace_once(text, '''function GameLoad:DoSelectItem(option)''', '''function GameLoad:HandleLoadLevelResult(res, msg)
+  if res ~= 1 then
+    self.GameLoad_Loading = false
+  end
+  GameLoad.superClass().HandleLoadLevelResult(self, res, msg)
+end
+
+function GameLoad:DoSelectItem(option)''')
+    text = replace_once(text, '''  local res = 0
+  if curPlayset == "ToyBox" then''', '''  if not t then
+    self.GameLoad_Loading = false
+    return
+  end
+  self.pendingLoadItem = t
+  local res = 0
+  if curPlayset == "ToyBox" then''')
+    text = replace_once(text, '''  local t = self.listData[selectedIndx]
+  if t.isStoredGlobally''', '''  local t = self.listData[selectedIndx]
+  if not t then
+    return
+  end
+  if t.isStoredGlobally''')
+    return replace_once(text, '''function GameLoad:onKeyDown(key)
+  if UI_IsPlalaGame()''', '''function GameLoad:onKeyDown(key)
+  if self.GameLoad_Loading or self:LoadInProgress() then
+    return
+  end
+  if UI_IsPlalaGame()''')
+
+
+def handle_save_result(text):
+    text = replace_once(text, '''function GameSave:SaveFinished(t)
+  if self.doSaveCloud then''', '''function GameSave:SaveFinished(t)
+  if t.error then
+    self.isSavingLocal = false
+    self:SetFocus(true)
+    self.MessagePopup.body = t.msg and #t.msg > 0 and t.msg or "Scn_ErrorToyBoxGameSave"
+    self:ShowPopupMessage()
+    GameSave.superClass().SaveFinished(self, t)
+    return
+  end
+  if self.doSaveCloud then''')
+    text = replace_once(text, '''  if t.error and t.msg and #t.msg > 0 then
+    self.MessagePopup.body = t.msg
+    self:ShowPopupMessage()
+    GameSave.superClass().SaveFinished(self, t)
+    return
+  end
+''', '')
+    return replace_once(text, '''    pauseScreen:RequestExit()
+    self:GoBack()''', '''    if pauseScreen then
+      pauseScreen:RequestExit()
+    end
+    self:GoBack()''')
 
 
 def choose_guest_character(text):
@@ -1730,8 +1854,11 @@ def patch_archive(path, *, guest_costumes=False, guest_discs=False, language_set
     with ZipFile(path) as archive:
         for filename, patch in (
             ("containerdata.lua", center_avatar_overlays),
-            ("pausemenu.lua", lambda source: hide_guest_feats(only_one_collection(source))),
+            ("pausemenu.lua", lambda source: use_host_progress_menus(only_one_collection(source))),
             ("featlist.lua", keep_local_coop_feats_open),
+            ("gamesaveloadugcbase.lua", lambda source: release_failed_load(keep_save_load_on_host(source))),
+            ("gameload.lua", recover_load_screen),
+            ("gamesave.lua", handle_save_result),
             ("virtualreader.lua", lambda source: hide_guest_game_tabs(use_shared_profile(source))),
             ("revive.lua", share_revive_characters),
             ("toolselect.lua", lambda source: equip_tools_for_screen_player(source, guest_discs)),

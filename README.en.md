@@ -18,6 +18,11 @@ Choose the game language in **Settings** on the main menu. After you confirm, th
 
 In the same menu, set **Player Name 1** and **Player Name 2** independently. Names appear in player lists, take effect immediately, and are saved for future launches.
 
+## Known issues
+
+- When both players share the same view, they cannot accept each other’s invitations.
+- When Player 2 is connected, opening the Feats menu kicks you out of the game.
+
 ## Installation and recovery
 
 If you have the prebuilt `Split Screen for DI 2.0 v63` folder, close the game, run `Install.cmd`, and select the folder containing `DisneyInfinity2.exe`. The installer saves and verifies copies of all three files in `Split-Screen Backups` inside the game folder before replacing them. If a replacement fails, it attempts to restore any files it already replaced.

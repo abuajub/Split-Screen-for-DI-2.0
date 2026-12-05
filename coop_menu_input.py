@@ -7,6 +7,7 @@ from build_toybox_test import (
 from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, PLAYER_OF_AVATAR
 from coop_player_slot import GET_SLOT, LUA_PUSH_INTEGER
 
+READ_COLLECTION_NAVIGATION = 0x520
 READ_MENU_GAMEPAD = 0x5370
 READ_MENU_BUMPERS = 0x53C0
 USE_MOUSE_TOOL_WHEEL = 0x5400
@@ -18,6 +19,7 @@ RESUME_IN_BACKGROUND = 0x5880
 EDITOR_CURSOR_OWNER = 0x5900
 ACCEPT_LOCAL_TRAVEL = 0x5D00
 MATCH_TRAVEL_ACTIVITY = 0x5EBC
+QUEUE_MENU_BUTTON_IF_BOUND = 0x60A0
 EDITOR_MOUSE_INPUT = 0x65A0
 PAUSE_WORLD_FOR_CHARACTER_SCREEN = 0x75A0
 
@@ -46,6 +48,10 @@ START_ACTIVITY = 0xD962B0
 LEVEL_CHANGE_REQUEST = 0x169C180
 GET_OBJECT_EDITOR = 0xB0E300
 GET_AVATAR_EDITOR = 0xEB6BA0
+QUEUE_MENU_BUTTON = 0x4A3000
+BUTTON_BINDING_BUCKET_COUNT = 0x264
+WINDOW_HAS_FOCUS = 0x19AE0A2
+GET_ASYNC_KEY_STATE = 0x156F368
 
 CURSOR_DRIVER_METHODS = (
     (0x15BEC04, 0x4A0480, 0x5980, 0),  # Show
@@ -62,6 +68,7 @@ GUEST_ACTIONS = (
 )
 
 MENU_INPUT_CALLS = (
+    (0xB2E59A, QUEUE_MENU_BUTTON, QUEUE_MENU_BUTTON_IF_BOUND),
     (0x125554C, LOAD_SCREEN_DEFINITION, LOAD_PLAYER_TOOL_WHEEL),
     (0xA9C7E4, PAUSE_EVENT, PAUSE_CURSOR_EVENT),
     (0xA9C800, RESUME_EVENT, RESUME_CURSOR_EVENT),
@@ -84,6 +91,16 @@ def menu_input_hooks(code_rva, cursor_scope):
     driver = rva(INPUT_DRIVER)
     pad = code_rva + READ_MENU_GAMEPAD
     mouse = code_rva + USE_MOUSE_TOOL_WHEEL
+
+    # UI_ButtonQueue can select an input object with no bindings as focus
+    # returns to in-game co-op. The stock lookup divides by its bucket count.
+    queue_button_if_bound = f"""
+        cmp dword ptr [ecx + {BUTTON_BINDING_BUCKET_COUNT}], 0
+        je unbound
+        jmp {rva(QUEUE_MENU_BUTTON)}
+    unbound:
+        ret 4
+    """
 
     # Resolve the same slot used by gameplay, including the single-pad
     # keyboard handoff and the joining player's exclusive XInput binding.
@@ -125,6 +142,61 @@ def menu_input_hooks(code_rva, cursor_scope):
         movzx eax, byte ptr [eax + 0x1f]
         lea eax, [eax + edx*2]
     no_buttons:
+        ret
+    """
+
+    # The reader is player-based, but its movie does not always receive the
+    # mapped vertical actions. Poll the owning pad and the primary keyboard.
+    collection_navigation = f"""
+        push esi
+        push edi
+        xor esi, esi
+        cmp byte ptr [ebx + {rva(WINDOW_HAS_FOCUS)}], 0
+        je navigation_done
+        mov edi, eax
+        call {pad}
+        test eax, eax
+        jz check_keyboard
+        movzx esi, byte ptr [eax + 0x11]
+        movzx ecx, byte ptr [eax + 0x15]
+        lea esi, [esi + ecx*2]
+        movss xmm0, dword ptr [eax + 0x3c]
+        mov ecx, 0x3f0ccccd
+        movd xmm1, ecx
+        comiss xmm0, xmm1
+        jbe check_stick_down
+        or esi, 2
+        jmp check_keyboard
+    check_stick_down:
+        or ecx, 0x80000000
+        movd xmm1, ecx
+        comiss xmm1, xmm0
+        jbe check_keyboard
+        or esi, 1
+    check_keyboard:
+        mov ecx, dword ptr [ebx + {rva(GAME_PLAYERS)}]
+        xor eax, eax
+        test ecx, ecx
+        jz compare_owner
+        call {rva(PRIMARY_PLAYER)}
+    compare_owner:
+        cmp eax, edi
+        jne navigation_done
+        push 0x28
+        call dword ptr [ebx + {rva(GET_ASYNC_KEY_STATE)}]
+        test ax, ax
+        jns check_arrow_up
+        or esi, 1
+    check_arrow_up:
+        push 0x26
+        call dword ptr [ebx + {rva(GET_ASYNC_KEY_STATE)}]
+        test ax, ax
+        jns navigation_done
+        or esi, 2
+    navigation_done:
+        mov eax, esi
+        pop edi
+        pop esi
         ret
     """
 
@@ -620,9 +692,11 @@ def menu_input_hooks(code_rva, cursor_scope):
     """
 
     hooks = (
+        (QUEUE_MENU_BUTTON_IF_BOUND, queue_button_if_bound),
         (READ_MENU_GAMEPAD, get_pad),
         (READ_MENU_BUMPERS, bumpers),
         (USE_MOUSE_TOOL_WHEEL, mouse_wheel),
+        (READ_COLLECTION_NAVIGATION, collection_navigation),
         (LOAD_PLAYER_TOOL_WHEEL, load_wheel),
         (PAUSE_CURSOR_EVENT, preserve_cursor(PAUSE_EVENT)),
         (RESUME_CURSOR_EVENT, preserve_cursor(RESUME_EVENT)),

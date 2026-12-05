@@ -70,6 +70,8 @@ end
 addOverlayPositions(ContainerData.children.VirtualReader)
 addOverlayPositions(ContainerData.children.Revive)
 if platform == "TARGET_WIN32" then
+  addOverlayPositions(ContainerData.children.UpSell)
+  addOverlayPositions(ContainerData.children.UpsellSparks)
   ContainerData.children.ToolSelectGrid.position.horizontal = {
     view0 = {0.36, 0.025},
     view1 = {0.36, 0.525}
@@ -148,6 +150,136 @@ function PauseMenu:IsHost()
     if text.count(stock_quit) != 5:
         raise ValueError("Unexpected pause-menu quit options")
     return text.replace(stock_quit, "local quitOption = self:GetQuitOption(viewportID)")
+
+
+def keep_local_coop_feats_open(text):
+    text = replace_once(text, '''function FeatList:onEnter()
+  FeatList.superClass().onEnter(self)''', '''local KeyMap = require("KeyMap")
+
+function FeatList:onEnter()
+  self.localCoop = platform == "TARGET_WIN32" and tonumber(Players_NumLocalPlayers()) == 2
+  FeatList.superClass().onEnter(self)''')
+    text = replace_once(text, '''function FeatList:onKeyDown(key)
+  if self.numViews == 0 then''', '''function FeatList:onKeyDown(key)
+  if self.localCoop then
+    FeatList.superClass().onKeyDown(self, key)
+  elseif self.numViews == 0 then''')
+    text = replace_once(text, '''    return self:AddScreen({
+      screenName = "FeatDetailsPanel"
+    })''', '''    local screen = {screenName = "FeatDetailsPanel"}
+    if self.localCoop then
+      screen.playerNum = self.InstanceData.playerNum
+      screen.exclusive = false
+    end
+    return self:AddScreen(screen)''')
+    text = replace_once(text, '''    self.featsDetailsPanelHandle = self:CreateDetailsPanel()
+    self.panelShowing = true''', '''    local handle = self:CreateDetailsPanel()
+    if handle and handle ~= UI.INVALID_UI_HANDLE then
+      self.featsDetailsPanelHandle = handle
+      self.panelShowing = true
+    end''')
+    text = replace_once(text, '''  elseif not shouldShow and self.featsDetailsPanelHandle ~= nil then
+    self:CallScreenFunction(self.featsDetailsPanelHandle, "CloseScreen")
+    self.panelShowing = false''', '''  elseif not shouldShow and self.featsDetailsPanelHandle ~= nil then
+    if self.localCoop then
+      self:GoBack()
+    else
+      self:CallScreenFunction(self.featsDetailsPanelHandle, "CloseScreen")
+      self.panelShowing = false
+    end''')
+    text = replace_once(text, '''  if self.numViews > 0 then
+    self.featDetailsTable.showButtonLegend = true
+  end''', '''  if not self.featsDetailsPanelHandle or not self.featDetailsTable then
+    return
+  end
+  if self.numViews > 0 then
+    self.featDetailsTable.showButtonLegend = true
+  end''')
+    text = replace_once(text, '''function FeatList:SelectItem(option)
+  if platform == "TARGET_IOS"''', '''function FeatList:SelectItem(option)
+  if self.localCoop then
+    local index = tonumber(option)
+    local item = self.listData[index]
+    if item and not self:IsExitRequested() and not self:IsClosingDetails() then
+      self.selectedId = index
+      self:SetFeatDetailsTable()
+      self:RebuildDetailsPanel()
+      self.DataTable.closeOption = item.id
+    end
+    return
+  end
+  if platform == "TARGET_IOS"''')
+    text = replace_once(text, '''function FeatList:SelectedItemChanged(id)
+  self.selectedId = tonumber(id)''', '''function FeatList:SelectedItemChanged(id)
+  local index = tonumber(id)
+  if not self.listData[index] then
+    return
+  end
+  self.selectedId = index''')
+    text = replace_once(text, '''      local t = {}
+      t.text = "@" .. key''', '''      local t = {id = key}
+      t.text = "@" .. key''')
+    text = replace_once(text, '''  local selectedItemName = ava.GetTableKeyByIndex(self.DataTable.FeatListData, self.selectedId)
+  self.featDetailsTable = self.DataTable.FeatListData[selectedItemName]''', '''  local item = self.listData[self.selectedId]
+  self.featDetailsTable = item and self.DataTable.FeatListData[item.id]''')
+    return replace_once(text, '''function FeatList:CloseScreen()
+  self:CloseFeatDetailsScreen()
+  self:RequestExit()
+end''', '''function FeatList:IsClosingDetails()
+  if self.closingDetailsHandle and UI.GetScreenFromScreenHandle(self.closingDetailsHandle) then
+    return true
+  end
+  self.closingDetailsHandle = nil
+  return false
+end
+
+function FeatList:GoBack()
+  if not self.localCoop then
+    FeatList.superClass().GoBack(self)
+    return
+  end
+  if self.backPending or self:IsExitRequested() or self:IsClosingDetails() then
+    return
+  end
+  self.backPending = true
+  self:ScheduleTimer("OS_ONE_SHOT", 0.05, "FinishCoopBack")
+end
+
+function FeatList:FinishCoopBack()
+  self.backPending = false
+  if self:IsExitRequested() then
+    return
+  end
+  local handle = self.featsDetailsPanelHandle
+  if handle then
+    self.featsDetailsPanelHandle = nil
+    self.panelShowing = false
+    local details = UI.GetScreenFromScreenHandle(handle)
+    if details then
+      self.closingDetailsHandle = handle
+      details:RequestExit()
+    end
+    return
+  end
+  self:RequestExit()
+end
+
+function FeatList:CloseScreen()
+  if self.localCoop then
+    self:GoBack()
+  else
+    self:CloseFeatDetailsScreen()
+    self:RequestExit()
+  end
+end
+
+function FeatList:onExit()
+  if self.localCoop then
+    local agentHandle = Players.GetAvatarFromPlayerId(self.InstanceData.playerNum)
+    SendMessageToHelpManager("MissionLogClosed", "", agentHandle)
+  end
+  FeatList.superClass().onExit(self)
+end''')
 
 
 def choose_guest_character(text):
@@ -513,6 +645,25 @@ function VirtualReader:TabChangedHelper(difference)""")
 
 
 def use_collection_shortcuts(text):
+    text = replace_once(text, '''function VirtualReader:PollCollectionBumpers()
+''', '''function VirtualReader:PollCollectionNavigation()
+  local buttons = VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -11)
+  local previous = self.collectionNavigation or buttons
+  self.collectionNavigation = buttons
+  if self.collectionHasFocus == false or self.switching or self.isPurchaseSparkRibbonOpen
+      or not (self:IsHexMode() or self:IsRoundMode()) or UI_IsPlalaGame() then
+    return
+  end
+  if buttons % 2 == 1 and previous % 2 == 0 then
+    self:CallFlashFunction("_root.MoveCursorDown")
+  elseif buttons >= 2 and previous < 2 then
+    self:CallFlashFunction("_root.MoveCursorUp")
+  end
+end
+
+function VirtualReader:PollCollectionBumpers()
+  self:PollCollectionNavigation()
+''')
     start = text.index("function VirtualReader:GetNextCoinIndex(currentIx)\n")
     end = text.index("function VirtualReader:ApplyHexSelection()\n", start)
     text = text[:start] + """function VirtualReader:GetInstalledDisc(slot)
@@ -537,6 +688,9 @@ function VirtualReader:GetNextCoinIndex(currentIx)
 end
 
 function VirtualReader:GetPreviousCoinIndex(currentIx)
+  if currentIx == 0 then
+    currentIx = (self:IsHexMode() and MAX_HEX_COINS or MAX_ROUND_COINS) + 1
+  end
   for i = currentIx - 1, 1, -1 do
     local disc = self:GetInstalledDisc(i)
     if disc and disc ~= "" then
@@ -1577,6 +1731,7 @@ def patch_archive(path, *, guest_costumes=False, guest_discs=False, language_set
         for filename, patch in (
             ("containerdata.lua", center_avatar_overlays),
             ("pausemenu.lua", lambda source: hide_guest_feats(only_one_collection(source))),
+            ("featlist.lua", keep_local_coop_feats_open),
             ("virtualreader.lua", lambda source: hide_guest_game_tabs(use_shared_profile(source))),
             ("revive.lua", share_revive_characters),
             ("toolselect.lua", lambda source: equip_tools_for_screen_player(source, guest_discs)),
@@ -1717,8 +1872,6 @@ def patch_reader_movie(path, *, native_bumpers=False, collection_shortcuts=False
     pc_keys = b"GN_LST_SELECT,GN_LST_CANCEL,CANCEL,RIGHT,LEFT,LEFT_NOREP,DEFAULT_Y,GN_LST_PAGE_UP,GN_LST_PAGE_DOWN"
     plala_keys = b"GN_LST_SELECT,GN_LST_CANCEL,CANCEL,UP,DOWN,RIGHT,LEFT,LEFT_NOREP,UP_NOREP,DEFAULT_X,DEFAULT_Y,GN_LST_PAGE_UP,GN_LST_PAGE_DOWN"
     pc_extra = b",DEFAULT_X,KEY_X"
-    if collection_shortcuts:
-        pc_extra += b",UP,DOWN"
     for keys, extra_keys in ((pc_keys, pc_extra), (plala_keys, b"")):
         subscribed = keys.replace(b"GN_LST_PAGE_UP,GN_LST_PAGE_DOWN", page_events) + extra_keys
         key_offset = result.index(keys)
@@ -1755,9 +1908,9 @@ def patch_collection_shortcut_movie(movie):
     replace_in_listener(0x3F, 0x43, branch(0x10, 0x3F, y))
     replace_in_listener(y, 0xC2, compare_y + branch(0x1A, y + len(compare_y), dispatch) + show_filter)
 
-    # Up and Down already navigate and highlight the installed slots on Plala.
-    # Enable that navigation in the PC movie and retain the current ribbon ID.
-    for address in (listener + 0x47, listener + 0xEE, 0x422E3 + 0x28, 0x422E3 + 0x41,
+    # Lua routes vertical input on PC. Preserve the disc selection when the
+    # movie receives select or horizontal navigation while a slot has focus.
+    for address in (0x422E3 + 0x28, 0x422E3 + 0x41,
                     0x422E3 + 0x98, 0x43673 + 0x191, 0x43673 + 0x206, 0x43673 + 0x286,
                     0x38DF1 + 0x187, 0x38DF1 + 0x1B3, 0x38DF1 + 0x250,
                     0x38DF1 + 0x2A3, 0x38DF1 + 0x31A, 0x39534 + 0x15):
@@ -1778,6 +1931,36 @@ def patch_collection_shortcut_movie(movie):
     is_hex = bytes.fromhex("5d d0 03 2c f8 19 46 d0 03 01")
     info_hint = only_plala + is_hex + branch(0x11, 0x88 + len(only_plala) + len(is_hex), 0xC0)
     movie[0x39534 + 0x88:0x39534 + 0xA7] = info_hint.ljust(0xA7 - 0x88, b"\x02")
+
+    # MoveCursorDown used to skip navigation when the ribbon had focus.
+    # Read the equipped slots even if the filtered ribbon is empty.
+    move_cursor_down = 0x44602
+    body = 0x08  # Keep getlocal_0 and pushscope in the AVM2 prologue.
+    if movie[move_cursor_down + body - 2:move_cursor_down + body] != b"\xd0\x30":
+        raise ValueError("Unexpected scope setup in MoveCursorDown")
+    ribbon_item = movie[move_cursor_down + 0x1B:move_cursor_down + 0x29]
+    select_previous = bytes.fromhex("d0 5d d0 03 2c c4 1d d0 66 e2 07 46 d0 03 02 68 e2 07")
+    read_focus = bytes.fromhex("d0 66 e2 07")
+    focus_disc = bytes.fromhex("5d d0 03 2c ea 1c 2c 01 4f d0 03 02")
+    focus_ribbon = (movie[move_cursor_down + 0x64:move_cursor_down + 0x79]
+                    + movie[move_cursor_down + 0x7C:move_cursor_down + 0x8A])
+    focus_test = body + len(select_previous) + len(read_focus)
+    test_ribbon_item = focus_test + 4 + len(focus_disc)
+    mark_ribbon_item = test_ribbon_item + len(ribbon_item) + 1 + 4
+    skip_ribbon = mark_ribbon_item + 5
+    ribbon = skip_ribbon + 4
+    show_ribbon = ribbon + len(ribbon_item) + 1 + 4
+    redraw = show_ribbon + len(focus_ribbon)
+    move_down = (
+        select_previous + read_focus + branch(0x12, focus_test, ribbon) + focus_disc
+        + ribbon_item + b"\x20" + branch(0x13, mark_ribbon_item - 4, redraw)
+        + bytes.fromhex("d0 4f 9f 08 00") + branch(0x10, skip_ribbon, redraw)
+        + ribbon_item + b"\x20" + branch(0x13, show_ribbon - 4, redraw) + focus_ribbon
+        + bytes.fromhex("d0 4f a0 08 00 47")
+    )
+    if len(move_down) > 0x96 - body:
+        raise ValueError("The Down shortcut exceeds its movie slot")
+    movie[move_cursor_down + body:move_cursor_down + 0x96] = move_down.ljust(0x96 - body, b"\x02")
 
     # X reaches this fallback only when the character's costume was not toggled.
     # Keep Plala's legacy level-up action and route PC X to the focused slot.

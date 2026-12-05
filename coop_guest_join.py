@@ -6,7 +6,10 @@ from build_toybox_test import (
 )
 from coop_camera import ACTIVE_VIEWPORT_COUNT, CAMERA_STATE_SIZE
 from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, READER_SKU
-from coop_menu_input import PAUSE_IN_BACKGROUND, READ_MENU_BUMPERS, RESUME_IN_BACKGROUND, USE_MOUSE_TOOL_WHEEL
+from coop_menu_input import (
+    PAUSE_IN_BACKGROUND, READ_COLLECTION_NAVIGATION, READ_MENU_BUMPERS,
+    RESUME_IN_BACKGROUND, USE_MOUSE_TOOL_WHEEL,
+)
 from coop_player_slot import FIND_JOIN_PAD, LUA_PUSH_INTEGER, PAD_ID, SLOT_FOR_DEVICE, UNBIND_SLOT
 from coop_single_pad import HANDOFF_DRIVER
 
@@ -207,6 +210,8 @@ def guest_join_hooks(code_rva, state_rva):
         je dungeon_invite
         cmp eax, -10
         je shared_editor
+        cmp eax, -11
+        je collection_navigation
         mov ecx, dword ptr [ebx + {proxy}]
         test ecx, ecx
         jz rejected
@@ -245,6 +250,10 @@ def guest_join_hooks(code_rva, state_rva):
     menu_bumpers:
         mov eax, edi
         call {code_rva + READ_MENU_BUMPERS}
+        jmp push_result
+    collection_navigation:
+        mov eax, edi
+        call {code_rva + READ_COLLECTION_NAVIGATION}
         jmp push_result
     mouse_tool_wheel:
         mov eax, edi

@@ -718,6 +718,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
     if arenas_and_discs:
         from coop_arenas_discs import arenas_and_discs_hooks
         from coop_camera import camera_hooks
+        from coop_defend import defend_hooks
         from coop_dungeon_invites import (
             DUNGEON_INVITE_STATE_SIZE, dungeon_invite_hooks, dungeon_invite_notice_hook, primary_invite_notice_hooks,
         )
@@ -729,7 +730,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         from coop_menu_input import editor_mouse_hook, menu_input_hooks
         from coop_storage import storage_hooks
         functions += arenas_and_discs_hooks(code_rva, state_rva)
-        functions += storage_hooks(code_rva)
+        functions += storage_hooks(code_rva, state_rva)
         invite_state_rva = state_rva + GUEST_JOIN_STATE_SIZE
         editor_state_rva = invite_state_rva + DUNGEON_INVITE_STATE_SIZE
         functions += camera_hooks(code_rva, state_rva, editor_state_rva)
@@ -742,6 +743,7 @@ def build_payload(code_rva, state_rva, *, with_figure=False, with_collection=Fal
         functions += (guest_figure_warning_hook(code_rva, state_rva),)
         functions += (dungeon_invite_notice_hook(code_rva),)
         functions += shared_editor_hooks(code_rva, state_rva, editor_state_rva)
+        functions += defend_hooks(code_rva)
         functions += primary_invite_notice_hooks(code_rva, invite_state_rva)
     if language_settings:
         from coop_language import language_hooks
@@ -818,6 +820,7 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
     if arenas_and_discs:
         from coop_arenas_discs import DISC_POINTERS, ARENA_DISC_CALLS
         from coop_camera import CAMERA_CALLS
+        from coop_defend import DEFEND_CALLS, DEFEND_INLINE_CALLS
         from coop_dungeon_invites import DUNGEON_INVITE_CALLS, DUNGEON_INVITE_POINTERS
         from coop_editor import EDITOR_CALLS, EDITOR_INLINE_CALLS, EDITOR_POINTERS
         from coop_guest_join import GUEST_JOIN_CALLS, GUEST_JOIN_POINTERS
@@ -827,8 +830,8 @@ def patch_image(original, *, with_figure=False, with_collection=False, isolate_d
         slots.extend(EDITOR_POINTERS)
         slots.append((REQUEST_JOIN_SLOT, REQUEST_JOIN, NATIVE_JOIN_GUARD))
         calls += ARENA_DISC_CALLS + CAMERA_CALLS + MENU_INPUT_CALLS + GUEST_JOIN_CALLS + DUNGEON_INVITE_CALLS + EDITOR_CALLS
-        calls += STORAGE_CALLS
-        inline_calls += EDITOR_INLINE_CALLS + MENU_INPUT_INLINE_CALLS
+        calls += STORAGE_CALLS + DEFEND_CALLS
+        inline_calls += EDITOR_INLINE_CALLS + MENU_INPUT_INLINE_CALLS + DEFEND_INLINE_CALLS
     if language_settings:
         from coop_language import LANGUAGE_CALLS
         calls += LANGUAGE_CALLS

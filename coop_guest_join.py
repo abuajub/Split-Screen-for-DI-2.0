@@ -7,7 +7,7 @@ from build_toybox_test import (
 from coop_camera import ACTIVE_VIEWPORT_COUNT, CAMERA_STATE_SIZE
 from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, READER_SKU
 from coop_menu_input import (
-    PAUSE_IN_BACKGROUND, READ_COLLECTION_NAVIGATION, READ_MENU_BUMPERS,
+    PAUSE_IN_BACKGROUND, READ_COLLECTION_NAVIGATION, READ_COLLECTION_TAB_BUTTONS, READ_MENU_BUMPERS,
     RESUME_IN_BACKGROUND, USE_MOUSE_TOOL_WHEEL,
 )
 from coop_player_slot import FIND_JOIN_PAD, LUA_PUSH_INTEGER, PAD_ID, SLOT_FOR_DEVICE, UNBIND_SLOT
@@ -212,6 +212,8 @@ def guest_join_hooks(code_rva, state_rva):
         je shared_editor
         cmp eax, -11
         je collection_navigation
+        cmp eax, -12
+        je collection_tab_buttons
         mov ecx, dword ptr [ebx + {proxy}]
         test ecx, ecx
         jz rejected
@@ -254,6 +256,10 @@ def guest_join_hooks(code_rva, state_rva):
     collection_navigation:
         mov eax, edi
         call {code_rva + READ_COLLECTION_NAVIGATION}
+        jmp push_result
+    collection_tab_buttons:
+        mov eax, edi
+        call {code_rva + READ_COLLECTION_TAB_BUTTONS}
         jmp push_result
     mouse_tool_wheel:
         mov eax, edi

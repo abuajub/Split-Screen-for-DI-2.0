@@ -850,10 +850,98 @@ end
     return
   end
   local filterHandle''')
-    return replace_once(text, '''      screenName = "VirtualReaderFilterChooser"
+    text = replace_once(text, '''      screenName = "VirtualReaderFilterChooser"
 ''', '''      screenName = "VirtualReaderFilterChooser",
       playerNum = self.InstanceData.playerNum
 ''')
+    return remap_collection_buttons(use_collection_triggers(text))
+
+
+def use_collection_triggers(text):
+    start = text.index("function VirtualReader:PollCollectionBumpers()\n  self:PollCollectionNavigation()")
+    end = text.index("function VirtualReader:TabChangedHelper(difference)", start)
+    text = text[:start] + """function VirtualReader:PollCollectionBumpers()
+  self:PollCollectionNavigation()
+  local buttons = VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -12)
+  local previous = self.collectionTabButtons
+  self.collectionTabButtons = buttons
+  if self.collectionHasFocus == false then
+    return
+  end
+  if buttons % 2 == 1 and previous % 2 == 0 then
+    self:ShowFilter()
+    return
+  end
+  if buttons >= 8 and previous < 8 then
+    self:LevelUp()
+    return
+  end
+  local pressedLeft = buttons % 4 >= 2 and previous % 4 < 2
+  local pressedRight = buttons % 8 >= 4 and previous % 8 < 4
+  if pressedLeft ~= pressedRight then
+    self:TabChangedHelper(pressedLeft and -1 or 1)
+  end
+end
+
+""" + text[end:]
+    if '    self.collectionTabButtons = VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -12)' in text:
+        return text
+    return replace_once(text, '''    local buttons = VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -3)
+    self.collectionLeftHeld = buttons % 2 == 1
+    self.collectionRightHeld = buttons >= 2''', '''    self.collectionTabButtons = VirtualReader_GetCurrentAvatarSku(self.InstanceData.playerNum, -12)''')
+
+
+def remap_collection_buttons(text):
+    text = replace_once(text, '''function VirtualReader:LevelUp(id)
+  if platform == "TARGET_IOS" or platform == "TARGET_ANDROID" then''', '''function VirtualReader:LevelUp(id)
+  if platform == "TARGET_WIN32" then
+    if not self:IsCharacterMode() or self.collectionHasFocus == false
+        or self.isPurchaseSparkRibbonOpen or self.switching then
+      return
+    end
+    local character = self.currentPickedChar
+    if not self:GetAvailableAvatarData(character) or self:CharacterLocked(character) then
+      return
+    end
+    -- The engine reports -1 before the first progression record exists.
+    -- The price already checks whether another level is available.
+    if VirtualReaderData:GetLevelUpSparkCost(character) <= 0
+        or UI.GetHandleFromName("UpSell", self.InstanceData.playerNum) ~= UI.INVALID_UI_HANDLE then
+      return
+    end
+  end
+  if platform == "TARGET_IOS" or platform == "TARGET_ANDROID" then''')
+    return replace_once(text, '''    local upsellHandle = self:AddScreen({screenName = "UpSell"})
+    print("self.currentPickedChar " .. self.currentPickedChar)''', '''    local upsellHandle = self:AddScreen({
+      screenName = "UpSell",
+      playerNum = self.InstanceData.playerNum
+    })
+    if not upsellHandle or upsellHandle == UI.INVALID_UI_HANDLE then
+      return
+    end
+    print("self.currentPickedChar " .. self.currentPickedChar)''')
+
+
+def refresh_collection_after_level_purchase(text):
+    return replace_once(text, '''    local handle = UI.GetHandleFromName("VirtualReader", 0)
+    if handle ~= UI.INVALID_UI_HANDLE then
+      self:CallScreenFunctionByScreenName("VirtualReader", 0, "RebuildBuildMenuOptions")
+    end
+  elseif self:IsUpSellItemRespec() then''', '''    local player = self.InstanceData.playerNum
+    local handle = UI.GetHandleFromName("VirtualReader", player)
+    if handle ~= UI.INVALID_UI_HANDLE then
+      self:CallScreenFunction(handle, "RebuildBuildMenuOptions")
+    end
+  elseif self:IsUpSellItemRespec() then''')
+
+
+def open_collection_level_purchase(text):
+    return replace_once(text, '''  if (platform == "TARGET_WIN32" or platform == "TARGET_WIN8") and self:IsUpSellItemHex() == false and self:IsUpSellItemBundle() == false and self:IsUpSellItemRespec() == false and self:IsUpSellItemCostume() == false and self:IsUpSellItemRound() == false and (self:IsUpSellItemAvatar() == false or self:IsUpSellItemInPlayset() == true or self:IsUpSellItemInBasicStarterPack() == true) then''', '''  local useStarterPack = (platform == "TARGET_WIN32" or platform == "TARGET_WIN8")
+      and not (platform == "TARGET_WIN32" and self.isLevelUp and not UI_IsPlalaGame())
+  if useStarterPack and self:IsUpSellItemHex() == false and self:IsUpSellItemBundle() == false
+      and self:IsUpSellItemRespec() == false and self:IsUpSellItemCostume() == false
+      and self:IsUpSellItemRound() == false and (self:IsUpSellItemAvatar() == false
+          or self:IsUpSellItemInPlayset() == true or self:IsUpSellItemInBasicStarterPack() == true) then''')
 
 
 def filter_coop_prompts(text, screen):
@@ -1184,6 +1272,28 @@ return BaseMenu""")
 
 def use_screen_cursor_requests(text):
     return text.replace("UI_ShowCursor()", "self:RequestPlayerCursor()").replace("UI_HideCursor()", "self:ReleasePlayerCursor()")
+
+
+def skip_editor_release_for_skill_purchase(text):
+    # Confirming a skill does not use the Toy Box editor's virtual controller.
+    text = replace_once(text, '''    body = "@Scn_PurchaseGridItem",
+    list = "ButtonYes,ButtonNo",
+''', '''    body = "@Scn_PurchaseGridItem",
+    list = "ButtonYes,ButtonNo",
+    skipToyBoxButtonRelease = platform == "TARGET_WIN32",
+''')
+    return use_screen_cursor_requests(text)
+
+
+def honor_popup_editor_release_option(text):
+    text = replace_once(text, "  self.onSelect = t.onSelect\n",
+                        "  self.onSelect = t.onSelect\n  self.skipToyBoxButtonRelease = t.skipToyBoxButtonRelease\n")
+    return replace_once(text, '''  if build == "TOYBOX_TOGO" and self.buttonPrompts ~= nil and string.find(self.buttonPrompts, "Select") then
+    ToyboxController_ButtonUp("QUEUE_CB_X")
+''', '''  if build == "TOYBOX_TOGO" and not self.skipToyBoxButtonRelease
+      and self.buttonPrompts ~= nil and string.find(self.buttonPrompts, "Select") then
+    ToyboxController_ButtonUp("QUEUE_CB_X")
+''')
 
 
 def release_leaderboard_cursor(text):
@@ -1879,7 +1989,8 @@ def patch_archive(path, *, guest_costumes=False, guest_discs=False, language_set
             ("dod_trapsourcegrid.lua", use_screen_cursor_requests),
             ("hitchingpostgrid.lua", use_screen_cursor_requests),
             ("vendorgrid.lua", use_screen_cursor_requests),
-            ("skilltreegrid.lua", use_screen_cursor_requests),
+            ("skilltreegrid.lua", skip_editor_release_for_skill_purchase),
+            ("popup_base.lua", honor_popup_editor_release_option),
             ("helpbubble.lua", use_screen_cursor_requests),
             ("leaderboard.lua", release_leaderboard_cursor),
             ("hud_controller_prompts_avatar.lua", lambda source: filter_coop_prompts(source, "hud_controller_prompts_avatar")),
@@ -1904,6 +2015,10 @@ def patch_archive(path, *, guest_costumes=False, guest_discs=False, language_set
                     if collection_shortcuts:
                         changed = use_collection_shortcuts(changed)
             changes[filename] = changed.replace("\n", "\r\n").encode("utf-8")
+        if collection_shortcuts:
+            upsell = archive.read("upsell.lua").decode("utf-8").replace("\r\n", "\n")
+            upsell = open_collection_level_purchase(refresh_collection_after_level_purchase(upsell))
+            changes["upsell.lua"] = upsell.replace("\n", "\r\n").encode("utf-8")
         if language_settings or player_name_settings:
             settings = archive.read("settingsmenu.lua").decode("utf-8").replace("\r\n", "\n")
             if language_settings:
@@ -1988,12 +2103,12 @@ def patch_reader_movie(path, *, native_bumpers=False, collection_shortcuts=False
     result[method:method + 5] = signature
 
     # Append the Lua callback names without changing existing string indices.
-    callbacks = (b"GetCostumeButtonLabel", b"GetHexSlotLockLabel")
+    added_strings = (b"GetCostumeButtonLabel", b"GetHexSlotLockLabel")
     if collection_shortcuts:
-        callbacks += (b"RemoveFocusedDisc",)
-    string_count = 4006 + len(callbacks)
+        added_strings += (b"RemoveFocusedDisc", b"@button_north", b"LT", b"RT")
+    string_count = 4006 + len(added_strings)
     result[0xD3AC:0xD3AE] = bytes((0x80 | (string_count & 0x7F), string_count >> 7))
-    result[0x22FDB:0x22FDB] = b"".join(bytes([len(name)]) + name for name in callbacks)
+    result[0x22FDB:0x22FDB] = b"".join(bytes([len(s)]) + s for s in added_strings)
     # Keyboard-only tab events let Lua own the physical bumper presses
     # without processing the same press twice.
     pc_keys = b"GN_LST_SELECT,GN_LST_CANCEL,CANCEL,RIGHT,LEFT,LEFT_NOREP,DEFAULT_Y,GN_LST_PAGE_UP,GN_LST_PAGE_DOWN"
@@ -2017,7 +2132,7 @@ def patch_collection_shortcut_movie(movie):
     # Work in the verified stock ABC before the other edits shift its offsets.
     # These are offsets within VirtualReader_win32.keyDownListener.
     listener = 0x4420A
-    dispatch, done = 0x27D, 0x33D
+    done = 0x33D
 
     def branch(opcode, origin, target):
         return bytes([opcode]) + pack("<i", target - origin - 4)[:3]
@@ -2027,13 +2142,14 @@ def patch_collection_shortcut_movie(movie):
             raise ValueError("The collection shortcut exceeds its movie slot")
         movie[listener + start:listener + end] = code.ljust(end - start, b"\x02")
 
-    # Check Y after the movie's player and focus checks and before its key switch.
-    # The preceding costume block already jumps past this unused space.
-    y = 0xA6
-    compare_y = bytes.fromhex("d1 66 fa 0e 60 4b 66 c6 0a")  # event.keyCode, KeyMap.DEFAULT_Y
-    show_filter = bytes.fromhex("5d d0 03 2c cb 1d 4f d0 03 01 47")  # CallLua("ShowFilter"); return
-    replace_in_listener(0x3F, 0x43, branch(0x10, 0x3F, y))
-    replace_in_listener(y, 0xC2, compare_y + branch(0x1A, y + len(compare_y), dispatch) + show_filter)
+    # Use literal button labels in the existing hint clips. Gold Edition
+    # does not resolve the trigger localization keys in this movie.
+    movie[0x4183C + 0x25:0x4183C + 0x27] = bytes.fromhex("aa 1f")  # LT
+    movie[0x4183C + 0x38:0x4183C + 0x3A] = bytes.fromhex("ab 1f")  # RT
+    for offset in (0x2D4, 0x305):
+        address = 0x42A7A + offset
+        movie[address:address + 3] = b"\x26\x02\x02"  # Allow the gamepad hint on Windows.
+    movie[0x42A7A + 0x31A:0x42A7A + 0x31C] = bytes.fromhex("a9 1f")  # @button_north
 
     # Lua routes vertical input on PC. Preserve the disc selection when the
     # movie receives select or horizontal navigation while a slot has focus.
@@ -2313,7 +2429,8 @@ def main():
     parser.add_argument("--guest-discs", action="store_true", help="enable separate guest disc selections")
     parser.add_argument("--language-settings", action="store_true", help="show the language option in the Gold Edition main menu")
     parser.add_argument("--player-name-settings", action="store_true", help="show the player name option in the Gold Edition main menu")
-    parser.add_argument("--collection-shortcuts", action="store_true", help="enable Y for the filter and X for the focused disc")
+    parser.add_argument("--collection-shortcuts", action="store_true",
+                        help="enable LB for the filter, Y for level purchase and X for the focused disc")
     parser.add_argument("--shared-editor-ui", action="store_true", help="patch the shared editor in an existing presentation archive")
     parser.add_argument("--reader-movie", type=Path, nargs=2, metavar=("STOCK", "OUTPUT"),
                         help="build the companion Virtual Reader movie archive")

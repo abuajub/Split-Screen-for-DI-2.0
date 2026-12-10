@@ -8,9 +8,10 @@ from coop_collection_native import LUA_CHECK_PLAYER, LUA_GET_TOP, PEER, PLAYER_O
 from coop_player_slot import GET_SLOT, LUA_PUSH_INTEGER
 
 READ_COLLECTION_NAVIGATION = 0x520
-READ_MENU_GAMEPAD = 0x5370
-READ_MENU_BUMPERS = 0x53C0
+READ_MENU_GAMEPAD = 0x5380
+READ_MENU_BUMPERS = 0x53D0
 USE_MOUSE_TOOL_WHEEL = 0x5400
+READ_COLLECTION_TAB_BUTTONS = 0x54A0
 LOAD_PLAYER_TOOL_WHEEL = 0x5500
 PAUSE_CURSOR_EVENT = 0x5600
 RESUME_CURSOR_EVENT = 0x5700
@@ -142,6 +143,23 @@ def menu_input_hooks(code_rva, cursor_scope):
         movzx eax, byte ptr [eax + 0x1f]
         lea eax, [eax + edx*2]
     no_buttons:
+        ret
+    """
+
+    # The stock XInput update records LB, Y and the two triggers as digital
+    # buttons. Trigger state uses the game's normal XInput threshold.
+    collection_tab_buttons = f"""
+        call {pad}
+        test eax, eax
+        jz no_tab_buttons
+        movzx ecx, byte ptr [eax + 0x23]
+        movzx edx, byte ptr [eax + 0x25]
+        lea ecx, [ecx + edx*2]
+        movzx edx, byte ptr [eax + 0x1d]
+        movzx eax, byte ptr [eax + 0x1f]
+        lea eax, [eax + ecx*2]
+        lea eax, [eax + edx*8]
+    no_tab_buttons:
         ret
     """
 
@@ -696,6 +714,7 @@ def menu_input_hooks(code_rva, cursor_scope):
         (READ_MENU_GAMEPAD, get_pad),
         (READ_MENU_BUMPERS, bumpers),
         (USE_MOUSE_TOOL_WHEEL, mouse_wheel),
+        (READ_COLLECTION_TAB_BUTTONS, collection_tab_buttons),
         (READ_COLLECTION_NAVIGATION, collection_navigation),
         (LOAD_PLAYER_TOOL_WHEEL, load_wheel),
         (PAUSE_CURSOR_EVENT, preserve_cursor(PAUSE_EVENT)),
